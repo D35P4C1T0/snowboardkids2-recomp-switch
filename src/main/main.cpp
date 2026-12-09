@@ -5,16 +5,23 @@
 #include <vector>
 #include <array>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
 #include <cinttypes>
 
+#if !defined(__SWITCH__)
 #include "nfd.h"
+#endif
 
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
 #define SDL_MAIN_HANDLED
 #ifdef _WIN32
 #include "SDL.h"
+#elif defined(__SWITCH__)
+#include <switch.h>
+#include "SDL2/SDL.h"
+#include "../../switch/switch_audio.h"
 #else
 #include "SDL2/SDL.h"
 #include "SDL2/SDL_syswm.h"
@@ -26,6 +33,8 @@
 #undef Success
 #undef Always
 #endif
+
+#include "audio_queue.h"
 
 #include "zelda_config.h"
 #include "zelda_sound.h"
@@ -44,11 +53,13 @@
 #include "librecomp/mods.hpp"
 #include "librecomp/helpers.hpp"
 
+#if !defined(__SWITCH__)
 #include "mods/snowboardkids2_mod_template.h"
 #include "mods/snowboardkids2_randomizer.h"
 #include "mods/snowboardkids2_time_trial.h"
 #include "mods/snowboardkids2_quickstart.h"
 #include "mods/snowboardkids2_nepo_kids.h"
+#endif
 #include "sk2_game_version.h"
 #include "sk2_launcher.h"
 #include "recomp_theme.h"
@@ -164,6 +175,12 @@ static void apply_test_hud_ratio_override() {
 }
 
 ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::gfx_data_t) {
+#if defined(__SWITCH__)
+    // Avoid SDL_CreateWindow on Switch: switch-sdl2 binds an EGL/GLES surface
+    // to nwindowGetDefault(), which conflicts with NVK Vulkan presentation.
+    window = reinterpret_cast<SDL_Window*>(nwindowGetDefault());
+    return ultramodern::renderer::WindowHandle{ window };
+#else
     uint32_t flags = SDL_WINDOW_RESIZABLE;
     int window_width = 1600;
     int window_height = 960;
@@ -262,14 +279,45 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
 #else
     static_assert(false && "Unimplemented");
 #endif
+#endif
 }
 
 void update_gfx(void*) {
+#if defined(__SWITCH__)
+    u32 message = 0;
+    while (R_SUCCEEDED(appletGetMessage(&message))) {
+        if (!appletProcessMessage(message)) {
+            SDL_Event quit_event{};
+            quit_event.type = SDL_QUIT;
+            SDL_PushEvent(&quit_event);
+        }
+    }
+#endif
     recompinput::handle_events();
 }
 
+#if defined(__SWITCH__)
+void queue_samples(int16_t* audio_data, size_t sample_count) {
+    sk2::switch_audio::queue_samples(audio_data, sample_count, zelda64::get_main_volume() / 100.0f);
+}
+
+size_t get_frames_remaining() {
+    return sk2::switch_audio::get_frames_remaining();
+}
+
+void set_frequency(uint32_t freq) {
+    sk2::switch_audio::set_frequency(freq);
+}
+
+bool reset_audio(uint32_t) {
+    return sk2::switch_audio::init();
+}
+#else
+static std::mutex audio_mutex;
 static SDL_AudioCVT audio_convert;
 static SDL_AudioDeviceID audio_device = 0;
+static sk2::audio::QueueCorrector audio_queue_corrector;
+static std::array<float, 4 * 2> duplicated_sample_buffer{};
 
 // Samples per channel per second.
 static uint32_t sample_rate = 48000;
@@ -289,10 +337,12 @@ static uint32_t discarded_output_frames;
 constexpr uint32_t bytes_per_frame = input_channels * sizeof(float);
 
 void queue_samples(int16_t* audio_data, size_t sample_count) {
-    // Buffer for holding the output of swapping the audio channels. This is reused across
-    // calls to reduce runtime allocations.
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    if (audio_device == 0) {
+        return;
+    }
     static std::vector<float> swap_buffer;
-    static std::array<float, duplicated_input_frames * input_channels> duplicated_sample_buffer;
+    static std::vector<float> corrected_audio;
 
     // Make sure the swap buffer is large enough to hold the audio data, including any extra space needed for
     // resampling.
@@ -335,50 +385,34 @@ void queue_samples(int16_t* audio_data, size_t sample_count) {
         throw std::runtime_error("Error using SDL audio converter");
     }
 
-    uint64_t cur_queued_microseconds =
-        uint64_t(SDL_GetQueuedAudioSize(audio_device)) / bytes_per_frame * 1000000 / sample_rate;
-    uint32_t num_bytes_to_queue =
+    const uint64_t cur_queued_microseconds =
+        sk2::audio::queued_microseconds(SDL_GetQueuedAudioSize(audio_device), output_sample_rate, output_channels);
+    const uint32_t num_bytes_to_queue =
         audio_convert.len_cvt - output_channels * discarded_output_frames * sizeof(swap_buffer[0]);
-    float* samples_to_queue = swap_buffer.data() + output_channels * discarded_output_frames / 2;
+    const float* samples_to_queue = swap_buffer.data() + output_channels * discarded_output_frames / 2;
+    const size_t output_frames = num_bytes_to_queue / (output_channels * sizeof(float));
 
-    // Prevent audio latency from building up by skipping samples in incoming audio when too many samples are already
-    // queued. Skip samples based on how many microseconds of samples are queued already.
-    uint32_t skip_factor = cur_queued_microseconds / 100000;
-    if (skip_factor != 0) {
-        uint32_t skip_ratio = 1 << skip_factor;
-        num_bytes_to_queue /= skip_ratio;
-        for (size_t i = 0; i < num_bytes_to_queue / (output_channels * sizeof(swap_buffer[0])); i++) {
-            samples_to_queue[2 * i + 0] = samples_to_queue[2 * skip_ratio * i + 0];
-            samples_to_queue[2 * i + 1] = samples_to_queue[2 * skip_ratio * i + 1];
-        }
+    audio_queue_corrector.process(samples_to_queue, output_frames, cur_queued_microseconds, corrected_audio);
+    if (!corrected_audio.empty()) {
+        SDL_QueueAudio(audio_device, corrected_audio.data(), corrected_audio.size() * sizeof(float));
     }
-
-    // Queue the swapped audio data.
-    // Offset the data start by only half the discarded frame count as the other half of the discarded frames are at the
-    // end of the buffer.
-    SDL_QueueAudio(audio_device, samples_to_queue, num_bytes_to_queue);
 }
 
 size_t get_frames_remaining() {
-    constexpr float buffer_offset_frames = 1.0f;
-    // Get the number of remaining buffered audio bytes.
-    uint64_t buffered_byte_count = SDL_GetQueuedAudioSize(audio_device);
-
-    // Scale the byte count based on the ratio of sample rates and channel counts.
-    buffered_byte_count = buffered_byte_count * 2 * sample_rate / output_sample_rate / output_channels;
-
-    // Adjust the reported count to be some number of refreshes in the future, which helps ensure that
-    // there are enough samples even if the audio thread experiences a small amount of lag. This prevents
-    // audio popping on games that use the buffered audio byte count to determine how many samples
-    // to generate.
-    uint32_t frames_per_vi = (sample_rate / 60);
-    if (buffered_byte_count > (buffer_offset_frames * bytes_per_frame * frames_per_vi)) {
-        buffered_byte_count -= (buffer_offset_frames * bytes_per_frame * frames_per_vi);
-    } else {
-        buffered_byte_count = 0;
+    std::lock_guard<std::mutex> lock(audio_mutex);
+    if (audio_device == 0) {
+        return 0;
     }
-    // Convert from byte count to sample count.
-    return static_cast<uint32_t>(buffered_byte_count / bytes_per_frame);
+    constexpr uint64_t buffer_offset_frames = 1;
+    uint64_t remaining_frames =
+        sk2::audio::remaining_input_frames(SDL_GetQueuedAudioSize(audio_device), sample_rate, output_sample_rate, output_channels);
+    uint64_t frames_per_vi = (sample_rate / 60);
+    if (remaining_frames > buffer_offset_frames * frames_per_vi) {
+        remaining_frames -= buffer_offset_frames * frames_per_vi;
+    } else {
+        remaining_frames = 0;
+    }
+    return static_cast<size_t>(remaining_frames);
 }
 
 void update_audio_converter() {
@@ -392,15 +426,19 @@ void update_audio_converter() {
 
     // Calculate the number of samples to discard based on the sample rate ratio and the duplicate frame count.
     discarded_output_frames = duplicated_input_frames * output_sample_rate / sample_rate;
+    duplicated_sample_buffer.fill(0.0f);
+    audio_queue_corrector.reset();
 }
 
 void set_frequency(uint32_t freq) {
+    std::lock_guard<std::mutex> lock(audio_mutex);
     sample_rate = freq;
 
     update_audio_converter();
 }
 
 bool reset_audio(uint32_t output_freq) {
+    std::lock_guard<std::mutex> lock(audio_mutex);
     SDL_AudioSpec spec_desired{ .freq = (int) output_freq,
                                 .format = AUDIO_F32,
                                 .channels = (Uint8) output_channels,
@@ -411,8 +449,9 @@ bool reset_audio(uint32_t output_freq) {
                                 .size = 0,    // calculated
                                 .callback = nullptr,
                                 .userdata = nullptr };
+    SDL_AudioSpec spec_obtained{};
 
-    audio_device = SDL_OpenAudioDevice(nullptr, false, &spec_desired, nullptr, 0);
+    audio_device = SDL_OpenAudioDevice(nullptr, false, &spec_desired, &spec_obtained, 0);
     if (audio_device == 0) {
         std::string audio_error =
             std::string("No audio device could be found. Please make sure an audio device is available.\n"
@@ -423,11 +462,13 @@ bool reset_audio(uint32_t output_freq) {
     }
     SDL_PauseAudioDevice(audio_device, 0);
 
-    output_sample_rate = output_freq;
+    output_sample_rate = spec_obtained.freq > 0 ? uint32_t(spec_obtained.freq) : output_freq;
+    output_channels = spec_obtained.channels > 0 ? uint32_t(spec_obtained.channels) : 2;
     update_audio_converter();
 
     return true;
 }
+#endif
 
 extern RspUcodeFunc aspMain;
 
@@ -638,7 +679,7 @@ void release_preload(PreloadContext& context) {
     context = {};
 }
 
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__SWITCH__)
 
 struct PreloadContext {};
 
@@ -784,6 +825,23 @@ int main(int argc, char** argv) {
     recompui::programconfig::set_program_name(std::string{ zelda64::program_name });
     recompui::programconfig::set_program_id(std::u8string{ zelda64::program_id });
 
+#if defined(__SWITCH__)
+    std::set_terminate([]() {
+        std::_Exit(EXIT_FAILURE);
+    });
+    setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
+    setenv("NVK_SWITCH_WSI_CPU_COPY", "0", 0);
+    {
+        const std::filesystem::path app_dir = recompui::file::get_app_folder_path();
+        std::error_code dir_ec;
+        for (const char* sub : { "assets", "mods", "saves", "config", "cache" }) {
+            std::filesystem::create_directories(app_dir / sub, dir_ec);
+        }
+    }
+    if (!reset_audio(48000)) {
+        return EXIT_FAILURE;
+    }
+#else
     // Initialize SDL audio and set the output frequency.
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
         std::string audio_error = std::string("Failed to initialize audio.\nSDL error: ") + SDL_GetError();
@@ -796,6 +854,7 @@ int main(int argc, char** argv) {
 
     // Initialize native file dialogs after all fallible startup services have succeeded.
     NFD_Init();
+#endif
 
     // Source controller mappings file
     std::u8string controller_db_path = (recompui::file::get_program_path() / "recompcontrollerdb.txt").u8string();
@@ -811,6 +870,7 @@ int main(int argc, char** argv) {
         recomp::register_game(game);
     }
 
+#if !defined(__SWITCH__)
     recomp::mods::register_embedded_mod(
         "snowboardkids2_mod_template",
         { reinterpret_cast<const uint8_t*>(snowboardkids2_mod_template), snowboardkids2_mod_template_size });
@@ -827,6 +887,7 @@ int main(int argc, char** argv) {
     recomp::mods::register_embedded_mod(
         "snowboardkids2_nepo_kids",
         { reinterpret_cast<const uint8_t*>(snowboardkids2_nepo_kids), snowboardkids2_nepo_kids_size });
+#endif
 
     REGISTER_FUNC(recomp_get_target_aspect_ratio);
     REGISTER_FUNC(recomp_get_target_hud_aspect_ratio);
@@ -927,7 +988,16 @@ int main(int argc, char** argv) {
         .threads_callbacks = threads_callbacks,
     });
 
+#if defined(__SWITCH__)
+    sk2::switch_audio::shutdown();
+    SDL_Quit();
+#else
+    if (audio_device != 0) {
+        SDL_CloseAudioDevice(audio_device);
+        audio_device = 0;
+    }
     NFD_Quit();
+#endif
 
     if (preloaded) {
         release_preload(preload_context);

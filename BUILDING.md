@@ -78,3 +78,26 @@ Voilà! You should now have a `SnowboardKids2Recompiled` executable in the build
 
 > [!IMPORTANT]  
 > In the game itself, you should be using a standard ROM, not the decompressed one.
+
+## Nintendo Switch Homebrew
+
+### Requirements
+- [devkitPro](https://devkitpro.org/) with `devkitA64`, `libnx`, `switch-sdl2`, `switch-freetype`, `switch-tools`, and `DEVKITPRO` exported.
+- Host `cmake`, `ninja`, `python3`, and MIPS-capable `clang` + `ld.lld` (e.g. `brew install llvm lld` on macOS).
+- Docker (only for the one-time `switch-nvk` static Vulkan driver build).
+- Your own supported NTSC-U 1.1 ROM copied to the repo root as `snowboardkids2.z64`.
+
+### Build Steps
+
+```bash
+# 1. One-time Mesa NVK static Vulkan driver build (creates build/switch/nvk/source/nvk-switch)
+./scripts/build-switch-nvk.sh
+
+# 2. Build the Switch NRO and SD-card package (build/switch/full/snowboardkids2-switch.zip)
+./scripts/switch-build.sh
+
+# 3. Optional: launch over Wi-Fi via nxlink (open hbmenu using title takeover first)
+./scripts/switch-run.sh <switch-ip>
+```
+
+Extract `build/switch/full/snowboardkids2-switch.zip` to the root of your SD card and copy your own `snowboardkids2.z64` into `sdmc:/switch/snowboardkids2-recompiled/`. Launch via Homebrew Menu **title takeover** (hold `R` while launching a title).

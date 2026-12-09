@@ -104,6 +104,74 @@ if (CMAKE_SYSTEM_NAME MATCHES "Linux")
     option(RECOMP_FLATPAK "Configure the build for Flatpak compatibility." OFF)
 endif()
 
+set(SK2_IS_SWITCH FALSE)
+if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    set(SK2_IS_SWITCH TRUE)
+endif()
+
+if (SK2_IS_SWITCH)
+    set(SK2_SWITCH_DEPS_ROOT "${CMAKE_SOURCE_DIR}/build/switch/deps" CACHE PATH "Prepared Switch dependency tree")
+    set(SK2_SWITCH_NVK_ROOT "${CMAKE_SOURCE_DIR}/build/switch/nvk/source/nvk-switch" CACHE PATH "Packaged Switch NVK tree")
+    set(SK2_HOST_FILE_TO_C "${CMAKE_SOURCE_DIR}/build/tools/file-to-c/file_to_c" CACHE FILEPATH "Host file_to_c binary")
+    set(SK2_HOST_N64RECOMP "${CMAKE_SOURCE_DIR}/build/tools/n64recomp/N64Recomp" CACHE FILEPATH "Host N64Recomp binary")
+
+    if (NOT EXISTS "${SK2_SWITCH_DEPS_ROOT}/N64ModernRuntime/CMakeLists.txt" OR
+        NOT EXISTS "${SK2_SWITCH_DEPS_ROOT}/RecompFrontend/CMakeLists.txt" OR
+        NOT EXISTS "${SK2_SWITCH_DEPS_ROOT}/rt64/CMakeLists.txt")
+        message(FATAL_ERROR "Prepared Switch dependencies missing at ${SK2_SWITCH_DEPS_ROOT}. Run scripts/prepare-switch-dependencies.sh first.")
+    endif()
+    if (NOT EXISTS "${SK2_SWITCH_NVK_ROOT}/lib/libvulkan.a" OR NOT EXISTS "${SK2_SWITCH_NVK_ROOT}/lib/libexpat.a")
+        message(FATAL_ERROR "Packaged Switch NVK missing at ${SK2_SWITCH_NVK_ROOT}. Run scripts/build-switch-nvk.sh first.")
+    endif()
+
+    set(SK2_N64MODERNRUNTIME_SOURCE_DIR "${SK2_SWITCH_DEPS_ROOT}/N64ModernRuntime")
+    set(SK2_RECOMP_FRONTEND_SOURCE_DIR "${SK2_SWITCH_DEPS_ROOT}/RecompFrontend")
+    set(SK2_RT64_SOURCE_DIR "${SK2_SWITCH_DEPS_ROOT}/rt64")
+
+    find_package(PkgConfig REQUIRED)
+    # Use sdl2.pc only for include/library discovery: its Libs line pulls in
+    # devkitPro's Mesa-20 libEGL/libglapi/libdrm_nouveau, which collides with
+    # our Mesa-25 NVK libvulkan.a. We never use SDL's EGL backend on Switch.
+    pkg_check_modules(SWITCH_SDL2 REQUIRED sdl2)
+    find_library(SWITCH_SDL2_LIB NAMES SDL2 PATHS ${SWITCH_SDL2_LIBRARY_DIRS} REQUIRED)
+    pkg_check_modules(SWITCH_FREETYPE REQUIRED IMPORTED_TARGET freetype2)
+    if (NOT TARGET SDL2::SDL2)
+        add_library(SDL2::SDL2 STATIC IMPORTED GLOBAL)
+        set_target_properties(SDL2::SDL2 PROPERTIES
+            IMPORTED_LOCATION "${SWITCH_SDL2_LIB}"
+            INTERFACE_INCLUDE_DIRECTORIES "${SWITCH_SDL2_INCLUDE_DIRS}"
+            INTERFACE_LINK_LIBRARIES "nx;pthread"
+        )
+    endif()
+    set(SDL2_INCLUDE_DIRS "${SWITCH_SDL2_INCLUDE_DIRS}" CACHE PATH "" FORCE)
+    set(FREETYPE_INCLUDE_DIRS "${SWITCH_FREETYPE_INCLUDE_DIRS}" CACHE PATH "" FORCE)
+    set(FREETYPE_LIBRARIES PkgConfig::SWITCH_FREETYPE CACHE STRING "" FORCE)
+
+    add_library(SwitchNVK STATIC IMPORTED GLOBAL)
+    set_target_properties(SwitchNVK PROPERTIES
+        IMPORTED_LOCATION "${SK2_SWITCH_NVK_ROOT}/lib/libvulkan.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${SK2_SWITCH_NVK_ROOT}/include"
+    )
+    add_library(SwitchExpat STATIC IMPORTED GLOBAL)
+    set_target_properties(SwitchExpat PROPERTIES
+        IMPORTED_LOCATION "${SK2_SWITCH_NVK_ROOT}/lib/libexpat.a"
+    )
+
+    add_compile_definitions(
+        SK2_SWITCH=1
+        _GNU_SOURCE
+        IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS
+        RECOMP_SWITCH_APP_FOLDER="sdmc:/switch/snowboardkids2-recompiled"
+        PLUME_SDL_VULKAN_ENABLED
+        RT64_SDL_WINDOW_VULKAN
+        VK_USE_PLATFORM_VI_NN
+    )
+else()
+    set(SK2_N64MODERNRUNTIME_SOURCE_DIR "${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime")
+    set(SK2_RECOMP_FRONTEND_SOURCE_DIR "${CMAKE_SOURCE_DIR}/lib/RecompFrontend")
+    set(SK2_RT64_SOURCE_DIR "${CMAKE_SOURCE_DIR}/lib/rt64")
+endif()
+
 # Avoid warning about DOWNLOAD_EXTRACT_TIMESTAMP in CMake 3.24:
 if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.24.0")
     cmake_policy(SET CMP0135 NEW)
@@ -124,11 +192,11 @@ if (RECOMP_FLATPAK)
     add_compile_definitions(RECOMP_FLATPAK)
 endif()
 
-add_subdirectory(${CMAKE_SOURCE_DIR}/lib/rt64 ${CMAKE_BINARY_DIR}/rt64)
+add_subdirectory(${SK2_RT64_SOURCE_DIR} ${CMAKE_BINARY_DIR}/rt64)
 
 set(BUILD_SHARED_LIBS OFF)
 
-add_subdirectory(${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime)
+add_subdirectory(${SK2_N64MODERNRUNTIME_SOURCE_DIR} ${CMAKE_BINARY_DIR}/N64ModernRuntime)
 
 target_include_directories(rt64 PRIVATE ${CMAKE_BINARY_DIR}/rt64/src)
 
@@ -144,9 +212,9 @@ target_compile_options(RecompiledFuncs PRIVATE
 
 target_include_directories(RecompiledFuncs PRIVATE
     ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/ultramodern/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/librecomp/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/N64Recomp/include
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/ultramodern/include
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/librecomp/include
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/N64Recomp/include
 )
 
 file(GLOB FUNC_C_SOURCES ${CMAKE_SOURCE_DIR}/RecompiledFuncs/*.c)
@@ -157,6 +225,8 @@ target_sources(RecompiledFuncs PRIVATE ${FUNC_C_SOURCES} ${FUNC_CXX_SOURCES})
 # PatchesLib - Library containing the recompiled output for any custom function patches
 add_library(PatchesLib STATIC)
 
+target_compile_definitions(PatchesLib PRIVATE SK2_PATCHES_LIB=1)
+
 target_compile_options(PatchesLib PRIVATE
     # -Wno-unused-but-set-variable
     -fno-strict-aliasing
@@ -166,9 +236,9 @@ target_compile_options(PatchesLib PRIVATE
 
 target_include_directories(PatchesLib PRIVATE
     ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/ultramodern/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/librecomp/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/N64Recomp/include
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/ultramodern/include
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/librecomp/include
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/N64Recomp/include
 )
 
 target_sources(PatchesLib PRIVATE
@@ -180,9 +250,9 @@ set_source_files_properties(${CMAKE_SOURCE_DIR}/RecompiledPatches/patches.c PROP
 
 # Build patches elf
 if(NOT DEFINED PATCHES_C_COMPILER)
-    if(APPLE AND EXISTS "/opt/homebrew/opt/llvm/bin/clang")
+    if(CMAKE_HOST_APPLE AND EXISTS "/opt/homebrew/opt/llvm/bin/clang")
         set(PATCHES_C_COMPILER "/opt/homebrew/opt/llvm/bin/clang")
-    elseif(APPLE AND EXISTS "/usr/local/opt/llvm/bin/clang")
+    elseif(CMAKE_HOST_APPLE AND EXISTS "/usr/local/opt/llvm/bin/clang")
         set(PATCHES_C_COMPILER "/usr/local/opt/llvm/bin/clang")
     else()
         set(PATCHES_C_COMPILER clang)
@@ -190,13 +260,21 @@ if(NOT DEFINED PATCHES_C_COMPILER)
 endif()
 
 if(NOT DEFINED PATCHES_LD)
-    if(APPLE AND EXISTS "/opt/homebrew/bin/ld.lld")
+    if(CMAKE_HOST_APPLE AND EXISTS "/opt/homebrew/opt/llvm/bin/ld.lld")
+        set(PATCHES_LD "/opt/homebrew/opt/llvm/bin/ld.lld")
+    elseif(CMAKE_HOST_APPLE AND EXISTS "/opt/homebrew/bin/ld.lld")
         set(PATCHES_LD "/opt/homebrew/bin/ld.lld")
-    elseif(APPLE AND EXISTS "/usr/local/bin/ld.lld")
+    elseif(CMAKE_HOST_APPLE AND EXISTS "/usr/local/bin/ld.lld")
         set(PATCHES_LD "/usr/local/bin/ld.lld")
     else()
         set(PATCHES_LD ld.lld)
     endif()
+endif()
+
+if(SK2_IS_SWITCH)
+    set(SK2_PATCH_RECOMP_EXECUTABLE "${SK2_HOST_N64RECOMP}")
+else()
+    set(SK2_PATCH_RECOMP_EXECUTABLE "./N64Recomp")
 endif()
 
 if(WIN32)
@@ -225,7 +303,7 @@ add_custom_command(OUTPUT
                        ${CMAKE_SOURCE_DIR}/RecompiledPatches/funcs.h
                    # TODO: Look into why modifying patches requires two builds to take
                    COMMAND ${CMAKE_COMMAND}
-                           -DRUN_EXECUTABLE=./N64Recomp
+                           -DRUN_EXECUTABLE=${SK2_PATCH_RECOMP_EXECUTABLE}
                            -DRUN_ARGUMENTS=patches.toml
                            -DRUN_ATTEMPTS=${PATCH_RECOMP_ATTEMPTS}
                            -DRUN_DELAY_SECONDS=2
@@ -262,25 +340,33 @@ set (SOURCES
 
 if (APPLE)
     list(APPEND SOURCES ${CMAKE_SOURCE_DIR}/src/main/support_apple.mm)
+elseif (SK2_IS_SWITCH)
+    list(APPEND SOURCES
+        ${CMAKE_SOURCE_DIR}/switch/switch_platform.cpp
+        ${CMAKE_SOURCE_DIR}/switch/switch_audio.cpp
+    )
+    set_source_files_properties(${CMAKE_SOURCE_DIR}/rsp/aspMain.cpp PROPERTIES
+        COMPILE_OPTIONS "-O3;-DSK2_SWITCH_RSP_VECTOR_MEMORY=1"
+    )
 endif()
 
 target_include_directories(SnowboardKids2Recompiled PRIVATE
     ${SNOWBOARDKIDS_THEME_INCLUDE_DIR}
     ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/N64Recomp/include
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/thirdparty
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/thirdparty/concurrentqueue
-    ${CMAKE_SOURCE_DIR}/lib/RecompFrontend/recompinput/include
-    ${CMAKE_SOURCE_DIR}/lib/RecompFrontend/recompui/include
-    ${CMAKE_SOURCE_DIR}/lib/RecompFrontend/recompui/src
-    ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib
-    ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib/hlslpp/include
-    ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib/dxc/inc
-    ${CMAKE_SOURCE_DIR}/lib/rt64/src
-    ${CMAKE_SOURCE_DIR}/lib/rt64/src/rhi
-    ${CMAKE_SOURCE_DIR}/lib/rt64/src/render
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/N64Recomp/include
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/thirdparty
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/thirdparty/concurrentqueue
+    ${SK2_RECOMP_FRONTEND_SOURCE_DIR}/recompinput/include
+    ${SK2_RECOMP_FRONTEND_SOURCE_DIR}/recompui/include
+    ${SK2_RECOMP_FRONTEND_SOURCE_DIR}/recompui/src
+    ${SK2_RT64_SOURCE_DIR}/src/contrib
+    ${SK2_RT64_SOURCE_DIR}/src/contrib/hlslpp/include
+    ${SK2_RT64_SOURCE_DIR}/src/contrib/dxc/inc
+    ${SK2_RT64_SOURCE_DIR}/src
+    ${SK2_RT64_SOURCE_DIR}/src/rhi
+    ${SK2_RT64_SOURCE_DIR}/src/render
     ${CMAKE_SOURCE_DIR}/lib/freetype-windows-binaries/include
-    ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib/nativefiledialog-extended/src/include
+    ${SK2_RT64_SOURCE_DIR}/src/contrib/nativefiledialog-extended/src/include
     ${CMAKE_BINARY_DIR}/shaders
     ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_CURRENT_BINARY_DIR}
@@ -424,20 +510,21 @@ set (DXC_CS_OPTS "${DXC_COMMON_OPTS}" "-E" "CSMain" "-T cs_6_0")
 set (DXC_GS_OPTS "${DXC_COMMON_OPTS}" "-E" "GSMain" "-T gs_6_0")
 set (DXC_RT_OPTS "${DXC_COMMON_OPTS}" "-D" "RT_SHADER" "-T" "lib_6_3" "-fspv-target-env=vulkan1.1spirv1.4" "-fspv-extension=SPV_KHR_ray_tracing" "-fspv-extension=SPV_EXT_descriptor_indexing")
 
-if (${WIN32})
+if (CMAKE_HOST_WIN32)
     set (DXC "${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/bin/x64/dxc.exe")
-    add_compile_definitions(NOMINMAX)
+    if (WIN32)
+        add_compile_definitions(NOMINMAX)
+    endif()
 else()
-    if (APPLE)
-        # Apple's binary is universal, so it'll work on both x86_64 and arm64
+    if (CMAKE_HOST_APPLE)
         set (DXC "DYLD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/lib/arm64" "${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/bin/arm64/dxc-macos")
-        if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+        if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
             set(SPIRVCROSS "DYLD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/spirv-cross/lib/x64" "${PROJECT_SOURCE_DIR}/lib/rt64//src/contrib/spirv-cross/bin/x64/spirv-cross")
         else()
             set(SPIRVCROSS "DYLD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/spirv-cross/lib/arm64" "${PROJECT_SOURCE_DIR}/lib/rt64//src/contrib/spirv-cross/bin/x64/spirv-cross")
         endif()
     else()
-        if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+        if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
             set (DXC "LD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/lib/x64" "${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/bin/x64/dxc-linux")
         else()
             set (DXC "LD_LIBRARY_PATH=${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/lib/arm64" "${PROJECT_SOURCE_DIR}/lib/rt64/src/contrib/dxc/bin/arm64/dxc-linux")
@@ -445,16 +532,16 @@ else()
     endif()
 endif()
 
-set(RECOMP_FRONTEND_N64MODERNRUNTIME_PATH ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime)
-set(RECOMP_FRONTEND_RT64_PATH ${CMAKE_SOURCE_DIR}/lib/rt64)
+set(RECOMP_FRONTEND_N64MODERNRUNTIME_PATH ${SK2_N64MODERNRUNTIME_SOURCE_DIR})
+set(RECOMP_FRONTEND_RT64_PATH ${SK2_RT64_SOURCE_DIR})
 
-add_subdirectory(${CMAKE_SOURCE_DIR}/lib/RecompFrontend)
+add_subdirectory(${SK2_RECOMP_FRONTEND_SOURCE_DIR} ${CMAKE_BINARY_DIR}/RecompFrontend)
 
 target_include_directories(recompui BEFORE PRIVATE
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/thirdparty
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/thirdparty
 )
 target_include_directories(recompinput BEFORE PRIVATE
-    ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/thirdparty
+    ${SK2_N64MODERNRUNTIME_SOURCE_DIR}/thirdparty
 )
 
 target_link_libraries(SnowboardKids2Recompiled PRIVATE
@@ -468,31 +555,76 @@ target_link_libraries(SnowboardKids2Recompiled PRIVATE
     nfd
 )
 
-# Embed all .nrm files in the "mods" directory
-file(GLOB NRM_FILES "${CMAKE_SOURCE_DIR}/mods/*.nrm")
-
-set(GENERATED_NRM_SOURCES "")
-set(GENERATED_NRM_HEADERS "")
-
-foreach(NRM_FILE ${NRM_FILES})
-    get_filename_component(NRM_NAME ${NRM_FILE} NAME_WE)
-    set(OUT_C "${CMAKE_CURRENT_BINARY_DIR}/mods/${NRM_NAME}.c")
-    set(OUT_H "${CMAKE_CURRENT_BINARY_DIR}/mods/${NRM_NAME}.h")
-
-    add_custom_command(
-        OUTPUT ${OUT_C} ${OUT_H}
-        COMMAND file_to_c ${NRM_FILE} ${NRM_NAME} ${OUT_C} ${OUT_H}
-        DEPENDS ${NRM_FILE} file_to_c
+if (SK2_IS_SWITCH)
+    target_include_directories(SnowboardKids2Recompiled PRIVATE
+        ${SWITCH_SDL2_INCLUDE_DIRS}
+        ${SWITCH_FREETYPE_INCLUDE_DIRS}
     )
+    target_link_options(SnowboardKids2Recompiled PRIVATE
+        -Wl,--wrap=open
+        -Wl,--wrap=close
+        -Wl,--wrap=stat
+        -Wl,--wrap=lstat
+    )
+    set_property(TARGET SwitchNVK APPEND PROPERTY INTERFACE_LINK_LIBRARIES
+        SwitchExpat
+        libzstd_static
+        nx
+        m
+        pthread
+    )
+    target_link_libraries(plume PUBLIC
+        -Wl,--start-group
+        SwitchNVK
+        SwitchExpat
+        -Wl,--end-group
+    )
+    target_link_libraries(SnowboardKids2Recompiled PRIVATE
+        PkgConfig::SWITCH_FREETYPE
+        SDL2::SDL2
+    )
+    set_target_properties(SnowboardKids2Recompiled PROPERTIES
+        OUTPUT_NAME "snowboardkids2-recompiled"
+        SUFFIX ".elf"
+    )
+    nx_generate_nacp(snowboardkids2-recompiled.nacp
+        NAME "Snowboard Kids 2"
+        AUTHOR "Snowboard Kids 2: Recompiled"
+        VERSION "${SK2_GAME_VERSION}"
+    )
+    nx_create_nro(SnowboardKids2Recompiled
+        NACP snowboardkids2-recompiled.nacp
+        ICON "${CMAKE_SOURCE_DIR}/icons/switch.jpg"
+    )
+endif()
 
-    list(APPEND GENERATED_NRM_SOURCES ${OUT_C})
-    list(APPEND GENERATED_NRM_HEADERS ${OUT_H})
-endforeach()
+if (NOT SK2_IS_SWITCH)
+    # Embed all .nrm files in the "mods" directory
+    file(GLOB NRM_FILES "${CMAKE_SOURCE_DIR}/mods/*.nrm")
 
-target_sources(SnowboardKids2Recompiled PRIVATE ${GENERATED_NRM_SOURCES})
-if(GENERATED_NRM_HEADERS)
-    add_custom_target(EmbeddedMods DEPENDS ${GENERATED_NRM_SOURCES} ${GENERATED_NRM_HEADERS})
-    add_dependencies(SnowboardKids2Recompiled EmbeddedMods)
+    set(GENERATED_NRM_SOURCES "")
+    set(GENERATED_NRM_HEADERS "")
+
+    foreach(NRM_FILE ${NRM_FILES})
+        get_filename_component(NRM_NAME ${NRM_FILE} NAME_WE)
+        set(OUT_C "${CMAKE_CURRENT_BINARY_DIR}/mods/${NRM_NAME}.c")
+        set(OUT_H "${CMAKE_CURRENT_BINARY_DIR}/mods/${NRM_NAME}.h")
+
+        add_custom_command(
+            OUTPUT ${OUT_C} ${OUT_H}
+            COMMAND file_to_c ${NRM_FILE} ${NRM_NAME} ${OUT_C} ${OUT_H}
+            DEPENDS ${NRM_FILE} file_to_c
+        )
+
+        list(APPEND GENERATED_NRM_SOURCES ${OUT_C})
+        list(APPEND GENERATED_NRM_HEADERS ${OUT_H})
+    endforeach()
+
+    target_sources(SnowboardKids2Recompiled PRIVATE ${GENERATED_NRM_SOURCES})
+    if(GENERATED_NRM_HEADERS)
+        add_custom_target(EmbeddedMods DEPENDS ${GENERATED_NRM_SOURCES} ${GENERATED_NRM_HEADERS})
+        add_dependencies(SnowboardKids2Recompiled EmbeddedMods)
+    endif()
 endif()
 
 target_sources(SnowboardKids2Recompiled PRIVATE ${SOURCES})

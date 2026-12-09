@@ -1,0 +1,1889 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 57a3c4d..858c1c0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -45,8 +45,8 @@ if (WIN32)
+     # Dependencies that must be next to the DLL.
+     configure_file("${PROJECT_SOURCE_DIR}/src/contrib/dxc/bin/x64/dxcompiler.dll" "dxcompiler.dll" COPYONLY)
+     configure_file("${PROJECT_SOURCE_DIR}/src/contrib/dxc/bin/x64/dxil.dll" "dxil.dll" COPYONLY)
+-elseif (APPLE)
+-    if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
++elseif (CMAKE_HOST_APPLE)
++    if (CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "x86_64")
+         # find zlib and include in dyld path
+         find_library(ZLIB_LIBRARY NAMES z)
+         get_filename_component(ZLIB_PATH ${ZLIB_LIBRARY} DIRECTORY)
+@@ -69,12 +69,24 @@ set(ZSTD_LEGACY_SUPPORT OFF)
+ set(ZSTD_BUILD_STATIC ON)
+ set(ZSTD_BUILD_SHARED OFF)
+ 
+-add_subdirectory(src/tools/file_to_c)
++if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
++    if (NOT SK2_HOST_FILE_TO_C OR NOT EXISTS "${SK2_HOST_FILE_TO_C}")
++        message(FATAL_ERROR "SK2_HOST_FILE_TO_C must point to a runnable host file_to_c executable.")
++    endif()
++    add_executable(file_to_c IMPORTED GLOBAL)
++    set_target_properties(file_to_c PROPERTIES IMPORTED_LOCATION "${SK2_HOST_FILE_TO_C}")
++else()
++    add_subdirectory(src/tools/file_to_c)
++endif()
+ add_subdirectory(src/contrib/re-spirv)
+-add_subdirectory(src/contrib/nativefiledialog-extended)
++if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
++    add_library(nfd INTERFACE)
++else()
++    add_subdirectory(src/contrib/nativefiledialog-extended)
++endif()
+ add_subdirectory(src/contrib/zstd/build/cmake)
+ 
+-if (CMAKE_SYSTEM_NAME MATCHES "Linux" AND RT64_SDL_WINDOW_VULKAN)
++if ((CMAKE_SYSTEM_NAME MATCHES "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch") AND RT64_SDL_WINDOW_VULKAN)
+     set(PLUME_SDL_VULKAN_ENABLED TRUE)
+ elseif (APPLE)
+     set(PLUME_APPLE_RETINA_ENABLED ON)
+@@ -290,7 +302,12 @@ if (WIN32)
+     set(SDL2_LIBRARIES "SDL2" "SDL2main")
+     link_directories("${PROJECT_SOURCE_DIR}/src/contrib/mupen64plus-win32-deps/SDL2-2.26.3/lib/x64")
+ else()
+-    find_package(SDL2 REQUIRED)
++    if (NOT TARGET SDL2::SDL2)
++        find_package(SDL2 REQUIRED)
++    else()
++        set(SDL2_INCLUDE_DIRS "$<TARGET_PROPERTY:SDL2::SDL2,INTERFACE_INCLUDE_DIRECTORIES>")
++        set(SDL2_LIBRARIES SDL2::SDL2)
++    endif()
+ endif()
+ 
+ message(STATUS "${SDL2_INCLUDE_DIRS} ${SDL2_LIBRARIES}")
+diff --git a/src/common/rt64_emulator_configuration.cpp b/src/common/rt64_emulator_configuration.cpp
+index 303113d..a2ed967 100644
+--- a/src/common/rt64_emulator_configuration.cpp
++++ b/src/common/rt64_emulator_configuration.cpp
+@@ -10,7 +10,12 @@ namespace RT64 {
+     EmulatorConfiguration::EmulatorConfiguration() {
+         dither.postBlendNoise = true;
+         dither.postBlendNoiseNegative = false;
++#if defined(__SWITCH__)
++        // Keep framebuffers on the GPU by default; avoids expensive RDRAM readbacks.
++        framebuffer.renderToRAM = false;
++#else
+         framebuffer.renderToRAM = true;
++#endif
+         framebuffer.copyWithGPU = true;
+     }
+ };
+\ No newline at end of file
+diff --git a/src/common/rt64_mapped_file.cpp b/src/common/rt64_mapped_file.cpp
+index c5e9978..a8f7630 100644
+--- a/src/common/rt64_mapped_file.cpp
++++ b/src/common/rt64_mapped_file.cpp
+@@ -7,6 +7,7 @@
+ #if !defined(_WIN32)
+ #   include <cstring>
+ #   include <cstdio>
++#   include <cstdlib>
+ #   include <fcntl.h>
+ #   include <unistd.h>
+ #endif
+@@ -33,6 +34,10 @@ namespace RT64 {
+         if (fileHandle != nullptr) {
+             CloseHandle(fileHandle);
+         }
++#   elif defined(__SWITCH__)
++        free(fileView);
++        fileView = nullptr;
++        fileSize = 0;
+ #   else
+         if (fileView != MAP_FAILED) {
+             munmap(fileView, fileSize);
+@@ -80,6 +85,30 @@ namespace RT64 {
+         }
+ 
+         return true;
++#   elif defined(__SWITCH__)
++        FILE *file = fopen(path.c_str(), "rb");
++        if (file == nullptr) {
++            return false;
++        }
++        if (fseek(file, 0, SEEK_END) != 0) {
++            fclose(file);
++            return false;
++        }
++        const long measuredSize = ftell(file);
++        if (measuredSize <= 0 || fseek(file, 0, SEEK_SET) != 0) {
++            fclose(file);
++            return false;
++        }
++        fileSize = static_cast<size_t>(measuredSize);
++        fileView = malloc(fileSize);
++        const bool ok = fileView != nullptr && fread(fileView, 1, fileSize, file) == fileSize;
++        fclose(file);
++        if (!ok) {
++            free(fileView);
++            fileView = nullptr;
++            fileSize = 0;
++        }
++        return ok;
+ #   else
+         fileHandle = ::open(path.c_str(), O_RDONLY);
+         if (fileHandle == -1) {
+@@ -108,7 +137,7 @@ namespace RT64 {
+     }
+ 
+     bool MappedFile::isOpen() const {
+-#   if defined(_WIN32)
++#   if defined(_WIN32) || defined(__SWITCH__)
+         return (fileView != nullptr);
+ #   else
+         return (fileView != MAP_FAILED);
+@@ -122,6 +151,8 @@ namespace RT64 {
+     size_t MappedFile::size() const {
+ #   if defined(_WIN32)
+         return fileSize.QuadPart;
++#   elif defined(__SWITCH__)
++        return fileSize;
+ #   else
+         return static_cast<size_t>(fileSize);
+ #   endif
+diff --git a/src/common/rt64_mapped_file.h b/src/common/rt64_mapped_file.h
+index ff1c45a..56fdea4 100644
+--- a/src/common/rt64_mapped_file.h
++++ b/src/common/rt64_mapped_file.h
+@@ -8,7 +8,7 @@
+ 
+ #if defined(_WIN32)
+ #   include <Windows.h>
+-#else
++#elif !defined(__SWITCH__)
+ #   include <sys/mman.h>
+ #endif
+ 
+@@ -19,6 +19,9 @@ namespace RT64 {
+         HANDLE fileMappingHandle = nullptr;
+         LPVOID fileView = nullptr;
+         LARGE_INTEGER fileSize = {};
++#elif defined(__SWITCH__)
++        void *fileView = nullptr;
++        size_t fileSize = 0;
+ #else
+         int fileHandle = -1;
+         void *fileView = MAP_FAILED;
+diff --git a/src/common/rt64_thread.cpp b/src/common/rt64_thread.cpp
+index c4b080b..a78a470 100644
+--- a/src/common/rt64_thread.cpp
++++ b/src/common/rt64_thread.cpp
+@@ -47,6 +47,8 @@ namespace RT64 {
+         pthread_setname_np(pthread_self(), str.c_str());
+ #   elif defined(__APPLE__)
+         pthread_setname_np(str.c_str());
++#   elif defined(__SWITCH__)
++        (void)str;
+ #   else
+         static_assert(false, "Unimplemented");
+ #   endif
+@@ -55,7 +57,7 @@ namespace RT64 {
+     void Thread::setCurrentThreadPriority(Priority priority) {
+ #   if defined(_WIN32)
+         SetThreadPriority(GetCurrentThread(), toWindowsPriority(priority));
+-#   elif defined(__linux__) || defined(__APPLE__)
++#   elif defined(__linux__) || defined(__APPLE__) || defined(__SWITCH__)
+         // On Linux, thread priorities can't be changed under the default scheduler policy (SCHED_OTHER) and the other policies
+         // that are available without root privileges are lower priority. Instead you can set the thread's "nice" value, which ranges
+         // from -20 to 19 (lower being higher priority). However, by strict POSIX spec "nice" is meant to be per-process instead of
+diff --git a/src/gui/rt64_file_dialog.cpp b/src/gui/rt64_file_dialog.cpp
+index cea1ebd..6befa37 100644
+--- a/src/gui/rt64_file_dialog.cpp
++++ b/src/gui/rt64_file_dialog.cpp
+@@ -6,7 +6,9 @@
+ 
+ #include <cassert>
+ 
++#if !defined(__SWITCH__)
+ #include <nfd.h>
++#endif
+ 
+ #if defined(__APPLE__)
+ #   include "apple/rt64_apple.h"
+@@ -17,6 +19,13 @@ namespace RT64 {
+ 
+     std::atomic<bool> FileDialog::isOpen = false;
+ 
++#if defined(__SWITCH__)
++    void FileDialog::initialize() {}
++    void FileDialog::finish() {}
++    void FileDialog::getDirectoryPath(const Callback &callback) { callback({}); }
++    void FileDialog::getOpenFilename(const std::vector<FileFilter> &, const Callback &callback) { callback({}); }
++    void FileDialog::getSaveFilename(const std::vector<FileFilter> &, const Callback &callback) { callback({}); }
++#else
+     void FileDialog::initialize() {
+         NFD_Init();
+     }
+@@ -98,4 +107,5 @@ namespace RT64 {
+         isOpen = false;
+ 
+     }
++#endif
+ };
+\ No newline at end of file
+diff --git a/src/hle/rt64_application.cpp b/src/hle/rt64_application.cpp
+index ee8bc1f..227482b 100644
+--- a/src/hle/rt64_application.cpp
++++ b/src/hle/rt64_application.cpp
+@@ -6,8 +6,13 @@
+ #include "rhi/rt64_render_hooks.h"
+ 
+ #include <cinttypes>
++#include <chrono>
+ #include <filesystem>
+ 
++#if defined(__SWITCH__)
++#include <switch.h>
++#endif
++
+ #include "common/rt64_dynamic_libraries.h"
+ #include "common/rt64_elapsed_timer.h"
+ #include "common/rt64_math.h"
+@@ -30,6 +35,96 @@ namespace plume {
+ }
+ 
+ namespace RT64 {
++#if defined(__SWITCH__)
++    // Temporarily request Horizon FastLoad CPU clocks during shader compilation.
++    struct SwitchFastLoadScope {
++        bool active = false;
++        SwitchFastLoadScope() {
++            active = R_SUCCEEDED(appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad));
++        }
++        ~SwitchFastLoadScope() { finish(); }
++        void finish() {
++            if (active) {
++                appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
++                active = false;
++            }
++        }
++    };
++
++    // Minimal clear-rect progress bar that requires no shader pipeline.
++    class SwitchLoadingScreen {
++        RenderWorker *worker;
++        RenderSwapChain *swapChain;
++        std::unique_ptr<RenderCommandSemaphore> acquired, finished;
++        std::vector<std::unique_ptr<RenderFramebuffer>> framebuffers;
++        int32_t previousFill = -1;
++    public:
++        SwitchLoadingScreen(RenderDevice *device, RenderWorker *worker, RenderSwapChain *swapChain)
++            : worker(worker), swapChain(swapChain) {
++            acquired = device->createCommandSemaphore();
++            finished = device->createCommandSemaphore();
++            for (uint32_t i = 0; i < swapChain->getTextureCount(); i++) {
++                const RenderTexture *texture = swapChain->getTexture(i);
++                framebuffers.emplace_back(device->createFramebuffer(RenderFramebufferDesc(&texture, 1)));
++            }
++        }
++
++        void draw(float progress) {
++            const float clamped = std::clamp(progress, 0.0f, 1.0f);
++            const int32_t w = int32_t(swapChain->getWidth());
++            const int32_t h = int32_t(swapChain->getHeight());
++            const int32_t barW = (w * 3) / 5;
++            const int32_t barH = 24;
++            const int32_t left = (w - barW) / 2;
++            const int32_t top = (h - barH) / 2;
++            const int32_t right = left + barW;
++            const int32_t bottom = top + barH;
++            const int32_t innerW = std::max(0, (right - left) - 4);
++            const int32_t fillRight = left + 2 + int32_t(float(innerW) * clamped);
++            if (previousFill == fillRight) return;
++
++            uint32_t index = 0;
++            if (!swapChain->acquireTexture(acquired.get(), &index)) return;
++            auto *list = worker->commandList.get();
++            auto *texture = swapChain->getTexture(index);
++            list->begin();
++            list->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(texture, RenderTextureLayout::COLOR_WRITE));
++            list->setFramebuffer(framebuffers[index].get());
++            list->setViewports(RenderViewport(0, 0, float(w), float(h)));
++            list->setScissors(RenderRect(0, 0, w, h));
++            list->clearColor(0, RenderColor(0, 0, 0, 1));
++            const RenderRect border(left, top, right, bottom);
++            const RenderRect inside(left + 2, top + 2, right - 2, bottom - 2);
++            const RenderRect fill(left + 2, top + 2, fillRight, bottom - 2);
++            list->clearColor(0, RenderColor(1, 1, 1, 1), &border, 1);
++            list->clearColor(0, RenderColor(0, 0, 0, 1), &inside, 1);
++            if (fillRight > left + 2) list->clearColor(0, RenderColor(1, 0, 0, 1), &fill, 1);
++            list->barriers(RenderBarrierStage::NONE, RenderTextureBarrier(texture, RenderTextureLayout::PRESENT));
++            list->end();
++            const RenderCommandList *submitted = list;
++            RenderCommandSemaphore *wait = acquired.get();
++            RenderCommandSemaphore *signal = finished.get();
++            worker->commandQueue->executeCommandLists(&submitted, 1, &wait, 1, &signal, 1, worker->commandFence.get());
++            swapChain->present(index, &signal, 1);
++            worker->wait();
++            previousFill = fillRight;
++        }
++    };
++
++    static void waitForSwitchShaderWarmup(RasterShaderCache *cache, SwitchLoadingScreen &loading) {
++        for (;;) {
++            const auto shaders = cache->warmupProgress();
++            const uint32_t uber = cache->shaderUber->completedPipelines.load(std::memory_order_acquire);
++            loading.draw(0.1f + 0.85f * float(uber + shaders.first) / float(8 + shaders.second));
++            if (uber == 8 && shaders.first == shaders.second) break;
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++        }
++        cache->shaderUber->waitForPipelineCreation();
++        cache->device->savePipelineCache();
++        loading.draw(1.0f);
++    }
++#endif
++
+     // Constants
+ 
+     static std::unique_ptr<RenderInterface> CreateVulkanInterfaceWrapper(RenderWindow renderWindow) {
+@@ -341,6 +436,15 @@ namespace RT64 {
+         }
+ 
+         swapChain = presentGraphicsWorker->commandQueue->createSwapChain(swapChainDesc);
++#if defined(__SWITCH__)
++        // Allocate swapchain scanout images eagerly before shader and texture pools.
++        if (!swapChain->resize()) {
++            return SetupResult::GraphicsDeviceNotFound;
++        }
++        SwitchLoadingScreen loading(device.get(), presentGraphicsWorker.get(), swapChain.get());
++        loading.draw(0.05f);
++        SwitchFastLoadScope fastLoad;
++#endif
+ 
+         // Before configuring multisampling, make sure the device actually supports it for the formats we'll use. If it doesn't, turn off antialiasing in the configuration.
+         const RenderSampleCounts colorSampleCounts = device->getSampleCountsSupported(RenderTarget::colorBufferFormat(usesHDR));
+@@ -359,10 +463,20 @@ namespace RT64 {
+         // Create the shader caches.
+         // Estimate the amount of shader compiler threads by trying to use about half of the system's available threads.
+         // We need the ubershader pipelines done as soon as possible, so we use a different thread count that demands more of the system.
++#if defined(__SWITCH__)
++        // Serialize shader compilation on one large-stack worker so NVK's pipeline
++        // compiler never contends with gameplay or exhausts Horizon's 3 app cores.
++        rasterShaderCache = std::make_unique<RasterShaderCache>(1, 1);
++#else
+         const uint32_t rasterShaderThreads = std::max(threadsAvailable / 2U, 1U);
+         const uint32_t ubershaderThreads = uint32_t(std::max(int(threadsAvailable) - 2, 1));
+         rasterShaderCache = std::make_unique<RasterShaderCache>(rasterShaderThreads, ubershaderThreads);
++#endif
+         rasterShaderCache->setup(device.get(), renderInterface->getCapabilities().shaderFormat, shaderLibrary.get(), multisampling);
++#if defined(__SWITCH__)
++        waitForSwitchShaderWarmup(rasterShaderCache.get(), loading);
++        fastLoad.finish();
++#endif
+ 
+ #   if RT_ENABLED
+         if (device->getCapabilities().raytracing) {
+@@ -541,8 +655,18 @@ namespace RT64 {
+         }
+ #   endif
+ 
++#if defined(__SWITCH__)
++        workloadQueue->waitForWorkloadId(state->workloadId);
++        presentQueue->waitForPresentId(state->presentId);
++        std::scoped_lock renderingIdle(workloadQueue->threadMutex, presentQueue->threadMutex);
++        rasterShaderCache->waitForAll();
++        SwitchLoadingScreen loading(device.get(), presentGraphicsWorker.get(), swapChain.get());
++        loading.draw(0.0f);
++        SwitchFastLoadScope fastLoad;
++#else
+         // Destroy shader cache by waiting for the queues to be idle.
+         destroyShaderCache();
++#endif
+ 
+         // Recreate the multisampling shaders on the shader library.
+         const RenderMultisampling multisampling = RasterShader::generateMultisamplingPattern(userConfig.msaaSampleCount(), device->getCapabilities().sampleLocations);
+@@ -558,7 +682,13 @@ namespace RT64 {
+         state->updateMultisampling();
+ 
+         // Wait for all pipelines of the ubershader to be ready again.
++#if defined(__SWITCH__)
++        waitForSwitchShaderWarmup(rasterShaderCache.get(), loading);
++        fastLoad.finish();
++        sharedQueueResources->setUserConfig(userConfig, true);
++#else
+         rasterShaderCache->shaderUber->waitForPipelineCreation();
++#endif
+     }
+ 
+ #ifdef _WIN32
+@@ -695,6 +825,12 @@ namespace RT64 {
+         workloadVelocityUploader.reset();
+         workloadTilesUploader.reset();
+         sharedQueueResources.reset();
++#if defined(__SWITCH__)
++        if (rasterShaderCache != nullptr) {
++            rasterShaderCache->waitForAll();
++            device->savePipelineCache();
++        }
++#endif
+         rasterShaderCache.reset();
+ #   if RT_ENABLED
+         rtShaderCache.reset();
+diff --git a/src/hle/rt64_application_window.cpp b/src/hle/rt64_application_window.cpp
+index 08f83e5..0f7b4e6 100755
+--- a/src/hle/rt64_application_window.cpp
++++ b/src/hle/rt64_application_window.cpp
+@@ -81,7 +81,11 @@ namespace RT64 {
+ 
+     void ApplicationWindow::setup(const char *windowTitle, Listener *listener) {
+         assert(windowTitle != nullptr);
+-
++#   if defined(__SWITCH__)
++        (void)windowTitle;
++        setup(windowHandle, listener, 0);
++        return;
++#   else
+         // Find the right window dimension and placement.
+         const int Width = 1280;
+         const int Height = 720;
+@@ -168,6 +172,7 @@ namespace RT64 {
+         setup(windowHandle, listener, tid);
+ #   else
+         setup(windowHandle, listener, pthread_self());
++#   endif
+ #   endif
+     }
+ 
+@@ -229,6 +234,8 @@ namespace RT64 {
+         fullScreen = newFullScreen;
+ #   elif defined(__APPLE__)
+         windowWrapper->toggleFullscreen();
++#   elif defined(__SWITCH__)
++        fullScreen = newFullScreen;
+ #   elif defined(RT64_SDL_WINDOW_VULKAN)
+         if (newFullScreen) {
+             SDL_SetWindowFullscreen(windowHandle, SDL_WINDOW_FULLSCREEN_DESKTOP);
+@@ -279,6 +286,8 @@ namespace RT64 {
+         if ((refreshRate % 10) == 9) {
+             refreshRate++;
+         }
++#   elif defined(__SWITCH__)
++        refreshRate = 60;
+ #   elif defined(RT64_SDL_WINDOW_VULKAN)
+         int displayIndex = SDL_GetWindowDisplayIndex(windowHandle);
+         if (displayIndex < 0) {
+@@ -347,6 +356,8 @@ namespace RT64 {
+         GetWindowRect(windowHandle, &rect);
+         newWindowLeft = rect.left;
+         newWindowTop = rect.top;
++#   elif defined(__SWITCH__)
++        // Horizon exposes a single fixed-position surface.
+ #   elif defined(RT64_SDL_WINDOW_VULKAN)
+         SDL_GetWindowPosition(windowHandle, &newWindowLeft, &newWindowTop);
+ #   elif defined(__linux__)
+diff --git a/src/hle/rt64_framebuffer_manager.cpp b/src/hle/rt64_framebuffer_manager.cpp
+index d7caa12..26fb62d 100644
+--- a/src/hle/rt64_framebuffer_manager.cpp
++++ b/src/hle/rt64_framebuffer_manager.cpp
+@@ -120,7 +120,7 @@ namespace RT64 {
+         tileCopy.left = std::clamp<long>(lround(fbTile.left * resolutionScale.x), 0, RenderTarget::MaxDimension);
+         tileCopy.top = std::clamp<long>(lround(fbTile.top * resolutionScale.y), 0, RenderTarget::MaxDimension);
+         tileCopy.ulScaleS = true;
+-        tileCopy.ulScaleS = true;
++        tileCopy.ulScaleT = true;
+         tileCopy.texelShift = { 0, 0 };
+         tileCopy.texelMask = { UINT_MAX, UINT_MAX };
+         tileCopy.ditherOffset = { tileCopy.left, tileCopy.top };
+@@ -277,7 +277,7 @@ namespace RT64 {
+         TileCopy &dstTile = tileCopies[op.reinterpretTile.dstId];
+         dstTile.id = op.reinterpretTile.dstId;
+         dstTile.ulScaleS = op.reinterpretTile.ulScaleS;
+-        dstTile.ulScaleS = op.reinterpretTile.ulScaleS;
++        dstTile.ulScaleT = op.reinterpretTile.ulScaleT;
+         dstTile.texelShift = op.reinterpretTile.texelShift;
+         dstTile.texelMask = op.reinterpretTile.texelMask;
+         dstTile.usedWidth = dstTileWidth;
+diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
+index 7de5b69..d54f61b 100644
+--- a/src/hle/rt64_present_queue.cpp
++++ b/src/hle/rt64_present_queue.cpp
+@@ -20,10 +20,17 @@ namespace RT64 {
+         presentThreadRunning = false;
+         cursorCondition.notify_all();
+ 
++#if defined(__SWITCH__)
++        if (presentThreadStarted) {
++            pthread_join(presentThread, nullptr);
++            presentThreadStarted = false;
++        }
++#else
+         if (presentThread != nullptr) {
+             presentThread->join();
+             delete presentThread;
+         }
++#endif
+ 
+         presentIdCondition.notify_all();
+     }
+@@ -39,15 +46,11 @@ namespace RT64 {
+         int nextWriteCursor = (writeCursor + 1) % presents.size();
+ 
+         // Stall the thread until the barrier is lifted if we're trying to write on a present being used by the GPU.
+-        bool waitForBarrier;
+-        do {
+-            const std::scoped_lock lock(cursorMutex);
+-            waitForBarrier = (nextWriteCursor == barrierCursor);
+-        } while (waitForBarrier);
+-
+-        // Modify the cursor and notify anything waiting on the queue.
+         {
+-            const std::scoped_lock lock(cursorMutex);
++            std::unique_lock<std::mutex> lock(cursorMutex);
++            cursorCondition.wait(lock, [&]() {
++                return (nextWriteCursor != barrierCursor) || !presentThreadRunning;
++            });
+             writeCursor = nextWriteCursor;
+         }
+ 
+@@ -89,8 +92,24 @@ namespace RT64 {
+         viRenderer = std::make_unique<VIRenderer>();
+ 
+         presentThreadRunning = true;
++#if defined(__SWITCH__)
++        constexpr size_t SwitchPresentStackSize = 8U * 1024U * 1024U;
++        pthread_attr_t attr{};
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, SwitchPresentStackSize);
++        presentThreadStarted = pthread_create(&presentThread, &attr, &PresentQueue::switchPresentThreadEntry, this) == 0;
++        pthread_attr_destroy(&attr);
++#else
+         presentThread = new std::thread(&PresentQueue::threadLoop, this);
++#endif
++    }
++
++#if defined(__SWITCH__)
++    void *PresentQueue::switchPresentThreadEntry(void *argument) {
++        static_cast<PresentQueue *>(argument)->threadLoop();
++        return nullptr;
+     }
++#endif
+ 
+     void PresentQueue::threadPresent(const Present &present, bool &swapChainValid) {
+         FramebufferManager &fbManager = ext.sharedResources->framebufferManager;
+@@ -342,7 +361,25 @@ namespace RT64 {
+                 }
+                 
+                 commandList->setFramebuffer(swapChainFramebuffer);
++#if defined(__SWITCH__)
++                bool needClear = (renderParams.texture == nullptr);
++                if (!needClear) {
++                    RenderViewport viViewport{};
++                    RenderRect viScissor{};
++                    VIRenderer::getViewportAndScissor(ext.swapChain, present.screenVI, renderParams.resolutionScale,
++                        renderParams.downsamplingScale, renderParams.removeBlackBorders, viViewport, viScissor);
++                    needClear = (viViewport.x > 0.0f) || (viViewport.y > 0.0f) ||
++                        (viViewport.x + viViewport.width < float(ext.swapChain->getWidth())) ||
++                        (viViewport.y + viViewport.height < float(ext.swapChain->getHeight()));
++                }
++                if (needClear) {
++                    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(ext.swapChain->getWidth()), float(ext.swapChain->getHeight())));
++                    commandList->setScissors(RenderRect(0, 0, ext.swapChain->getWidth(), ext.swapChain->getHeight()));
++                    commandList->clearColor();
++                }
++#else
+                 commandList->clearColor();
++#endif
+ 
+                 if (renderParams.texture != nullptr) {
+                     commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(renderParams.texture, RenderTextureLayout::SHADER_READ));
+@@ -366,7 +403,9 @@ namespace RT64 {
+                     RenderCommandSemaphore *waitSemaphore = acquiredSemaphore.get();
+                     RenderCommandSemaphore *signalSemaphore = drawSemaphores[swapChainIndex].get();
+                     ext.presentGraphicsWorker->commandQueue->executeCommandLists(&commandList, 1, &waitSemaphore, 1, &signalSemaphore, 1, ext.presentGraphicsWorker->commandFence.get());
++#if !defined(__SWITCH__)
+                     ext.presentGraphicsWorker->wait();
++#endif
+                 }
+             }
+ 
+@@ -390,10 +429,12 @@ namespace RT64 {
+             }
+ 
+             if (presentFrame && swapChainValid) {
++#if !defined(__SWITCH__)
+                 // Wait until the approximate time the next present should be at the current intended rate.
+                 if ((presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
+                     Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
+                 }
++#endif
+ 
+                 if (presentWaitEnabled) {
+                     ext.swapChain->wait();
+@@ -402,6 +443,10 @@ namespace RT64 {
+                 RenderCommandSemaphore *waitSemaphore = drawSemaphores[swapChainIndex].get();
+                 presentTimestamp = Timer::current();
+                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
++#if defined(__SWITCH__)
++                // Wait after submitting present so render and WSI queue cleanly in FIFO order.
++                ext.presentGraphicsWorker->wait();
++#endif
+                 presentProfiler.logAndRestart();
+             }
+         }
+@@ -427,8 +472,11 @@ namespace RT64 {
+     }
+     
+     void PresentQueue::threadAdvanceBarrier() {
+-        std::scoped_lock<std::mutex> cursorLock(cursorMutex);
+-        barrierCursor = (barrierCursor + 1) % presents.size();
++        {
++            std::scoped_lock<std::mutex> cursorLock(cursorMutex);
++            barrierCursor = (barrierCursor + 1) % presents.size();
++        }
++        cursorCondition.notify_all();
+     }
+ 
+     void PresentQueue::threadLoop() {
+@@ -450,6 +498,13 @@ namespace RT64 {
+         uint32_t displayTimingRate = UINT32_MAX;
+         const bool displayTiming = ext.device->getCapabilities().displayTiming;
+         bool swapChainValid = !ext.swapChain->needsResize();
++#if defined(__SWITCH__)
++        if (swapChainValid) {
++            ext.sharedResources->setSwapChainSize(ext.swapChain->getWidth(), ext.swapChain->getHeight());
++            ext.appWindow->detectRefreshRate();
++            ext.sharedResources->setSwapChainRate(ext.appWindow->getRefreshRate());
++        }
++#endif
+         while (presentThreadRunning) {
+             {
+                 std::unique_lock<std::mutex> cursorLock(cursorMutex);
+diff --git a/src/hle/rt64_present_queue.h b/src/hle/rt64_present_queue.h
+index e08b02c..d37e623 100644
+--- a/src/hle/rt64_present_queue.h
++++ b/src/hle/rt64_present_queue.h
+@@ -4,6 +4,10 @@
+ 
+ #pragma once
+ 
++#if defined(__SWITCH__)
++#include <pthread.h>
++#endif
++
+ #include "common/rt64_profiling_timer.h"
+ #include "gui/rt64_inspector.h"
+ #include "render/rt64_vi_renderer.h"
+@@ -39,7 +43,13 @@ namespace RT64 {
+         uint64_t presentId;
+         std::mutex presentIdMutex;
+         std::condition_variable presentIdCondition;
++#if defined(__SWITCH__)
++        pthread_t presentThread{};
++        bool presentThreadStarted = false;
++        static void *switchPresentThreadEntry(void *argument);
++#else
+         std::thread *presentThread = nullptr;
++#endif
+         std::mutex threadMutex;
+         std::atomic<bool> presentThreadRunning = false;
+         std::recursive_mutex inspectorMutex;
+diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
+index 00ebbf0..40faafa 100644
+--- a/src/hle/rt64_state.cpp
++++ b/src/hle/rt64_state.cpp
+@@ -65,7 +65,20 @@ namespace RT64 {
+         reset();
+     }
+ 
+-    State::~State() { }
++    State::~State() {
++#if defined(__SWITCH__)
++        waitPendingUpload();
++#endif
++    }
++
++#if defined(__SWITCH__)
++    void State::waitPendingUpload() {
++        if (pendingUploadWait && (ext.framebufferGraphicsWorker != nullptr)) {
++            ext.framebufferGraphicsWorker->wait();
++            pendingUploadWait = false;
++        }
++    }
++#endif
+ 
+     void State::setup(const External &ext) {
+         this->ext = ext;
+@@ -633,6 +646,9 @@ namespace RT64 {
+             framebufferManager.storeRAM(workload.fbStorage, RDRAM, fbPairIndex);
+             framebufferManager.checkRAM(RDRAM, differentFbs, true);
+             if (!differentFbs.empty()) {
++#if defined(__SWITCH__)
++                waitPendingUpload();
++#endif
+                 RenderWorkerExecution execution(ext.framebufferGraphicsWorker);
+                 framebufferManager.uploadRAM(ext.framebufferGraphicsWorker, differentFbs.data(), differentFbs.size(), workload.fbChangePool, RDRAM, true, drawFbOperations, drawFbDiscards, ext.shaderLibrary);
+             }
+@@ -1126,6 +1142,9 @@ namespace RT64 {
+         workload.drawData.gpuTiles.resize(workload.drawData.callTiles.size());
+ 
+         // Start uploading the entire draw data for all the framebuffer pairs that were processed.
++#if defined(__SWITCH__)
++        waitPendingUpload();
++#endif
+         workload.updateDrawDataRanges();
+         workload.uploadDrawData(ext.framebufferGraphicsWorker, ext.drawDataUploader);
+         workload.updateOutputBuffers(ext.framebufferGraphicsWorker);
+@@ -1583,7 +1602,14 @@ namespace RT64 {
+             ext.drawDataUploader->wait();
+             ext.transformsUploader->wait();
+             ext.framebufferGraphicsWorker->execute();
++#if defined(__SWITCH__)
++            // Leave upload copies in flight on the shared GPU FIFO; WorkloadQueue
++            // consumes them after this submission, and waitPendingUpload() drains
++            // before the next uploader reuse.
++            pendingUploadWait = true;
++#else
+             ext.framebufferGraphicsWorker->wait();
++#endif
+             ext.textureCache->waitForGPUUploads();
+         }
+ 
+@@ -1912,6 +1938,9 @@ namespace RT64 {
+                     uint64_t currentHash = XXH3_64bits(fbRAM, screenFb->RAMBytes);
+                     if (currentHash != screenFb->RAMHash) {
+                         {
++#if defined(__SWITCH__)
++                            waitPendingUpload();
++#endif
+                             RenderWorkerExecution workerExecution(worker);
+                             thread_local std::vector<uint32_t> fbDiscards;
+                             const std::scoped_lock lock(ext.presentQueue->screenFbChangePoolMutex);
+@@ -1968,6 +1997,9 @@ namespace RT64 {
+     }
+ 
+     void State::updateMultisampling() {
++#if defined(__SWITCH__)
++        waitPendingUpload();
++#endif
+         const RenderMultisampling multisampling = RasterShader::generateMultisamplingPattern(ext.userConfig->msaaSampleCount(), ext.device->getCapabilities().sampleLocations);
+         renderFramebufferManager->destroyAll();
+         renderTargetManager.destroyAll();
+@@ -1978,6 +2010,9 @@ namespace RT64 {
+     }
+ 
+     void State::inspect() {
++#if defined(__SWITCH__)
++        waitPendingUpload();
++#endif
+         ext.presentQueue->inspectorMutex.lock();
+         Inspector *inspector = ext.presentQueue->inspector.get();
+         if (inspector == nullptr) {
+diff --git a/src/hle/rt64_state.h b/src/hle/rt64_state.h
+index 4f10425..f5b41dc 100644
+--- a/src/hle/rt64_state.h
++++ b/src/hle/rt64_state.h
+@@ -164,6 +164,10 @@ namespace RT64 {
+         void listProcessEnd();
+         void updateScreen(const VI &newVI, bool fromEarlyPresent);
+         void updateMultisampling();
++#if defined(__SWITCH__)
++        bool pendingUploadWait = false;
++        void waitPendingUpload();
++#endif
+         void inspect();
+         void advanceWorkload(Workload &workload, bool paused);
+         void advancePresent(Present &present, bool paused);
+diff --git a/src/hle/rt64_workload_queue.cpp b/src/hle/rt64_workload_queue.cpp
+index 89f2425..b1dabde 100644
+--- a/src/hle/rt64_workload_queue.cpp
++++ b/src/hle/rt64_workload_queue.cpp
+@@ -22,6 +22,12 @@ namespace RT64 {
+         cursorCondition.notify_all();
+         idleCondition.notify_all();
+ 
++#if defined(__SWITCH__)
++        if (renderThreadStarted) {
++            pthread_join(renderThread, nullptr);
++            renderThreadStarted = false;
++        }
++#else
+         if (renderThread != nullptr) {
+             renderThread->join();
+             delete renderThread;
+@@ -31,6 +37,7 @@ namespace RT64 {
+             idleThread->join();
+             delete idleThread;
+         }
++#endif
+ 
+         workloadIdCondition.notify_all();
+     }
+@@ -51,15 +58,11 @@ namespace RT64 {
+         int nextWriteCursor = (writeCursor + 1) % workloads.size();
+ 
+         // Stall the thread until the barrier is lifted if we're trying to write on a workload being used by the GPU.
+-        bool waitForBarrier;
+-        do {
+-            const std::scoped_lock lock(cursorMutex);
+-            waitForBarrier = (nextWriteCursor == barrierCursor);
+-        } while (waitForBarrier);
+-
+-        // Modify the cursor and notify anything waiting on the queue.
+         {
+-            const std::scoped_lock lock(cursorMutex);
++            std::unique_lock<std::mutex> lock(cursorMutex);
++            cursorCondition.wait(lock, [&]() {
++                return (nextWriteCursor != barrierCursor) || !threadsRunning;
++            });
+             writeCursor = nextWriteCursor;
+         }
+ 
+@@ -102,9 +105,11 @@ namespace RT64 {
+         vertexProcessor = std::make_unique<VertexProcessor>(ext.device);
+         framebufferRenderer = std::make_unique<FramebufferRenderer>(ext.workloadGraphicsWorker, true, ext.createdGraphicsAPI, ext.shaderLibrary);
+         renderFramebufferManager = std::make_unique<RenderFramebufferManager>(ext.device);
++#if !defined(__SWITCH__)
+         if (ext.device->getCapabilities().queryPools) {
+             queryPool = ext.device->createQueryPool(2);
+         }
++#endif
+ 
+         projectionProcessor.setup(ext.workloadGraphicsWorker);
+         transformProcessor.setup(ext.workloadGraphicsWorker);
+@@ -112,10 +117,28 @@ namespace RT64 {
+         lookAtProcessor.setup(ext.workloadGraphicsWorker);
+ 
+         threadsRunning = true;
++#if defined(__SWITCH__)
++        // Horizon's default pthread stack overflows inside NVK/NAK. Skip idleThread on
++        // Switch since idle compute dispatches are unnecessary and can fault GM20B.
++        constexpr size_t SwitchRenderStackSize = 8U * 1024U * 1024U;
++        pthread_attr_t attr{};
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, SwitchRenderStackSize);
++        renderThreadStarted = pthread_create(&renderThread, &attr, &WorkloadQueue::switchRenderThreadEntry, this) == 0;
++        pthread_attr_destroy(&attr);
++#else
+         renderThread = new std::thread(&WorkloadQueue::renderThreadLoop, this);
+         idleThread = new std::thread(&WorkloadQueue::idleThreadLoop, this);
++#endif
+     }
+ 
++#if defined(__SWITCH__)
++    void *WorkloadQueue::switchRenderThreadEntry(void *argument) {
++        static_cast<WorkloadQueue *>(argument)->renderThreadLoop();
++        return nullptr;
++    }
++#endif
++
+     void WorkloadQueue::updateMultisampling() {
+         renderFramebufferManager->destroyAll();
+         dummyDepthTarget.reset();
+@@ -277,7 +300,11 @@ namespace RT64 {
+ 
+         if (ext.sharedResources->userConfigChanged) {
+             idleMutex.lock();
++#if defined(__SWITCH__)
++            idleActive = false;
++#else
+             idleActive = ext.sharedResources->userConfig.idleWorkActive;
++#endif
+             idleMutex.unlock();
+             idleCondition.notify_all();
+         }
+@@ -873,8 +900,11 @@ namespace RT64 {
+     }
+ 
+     void WorkloadQueue::threadAdvanceBarrier() {
+-        std::scoped_lock<std::mutex> cursorLock(cursorMutex);
+-        barrierCursor = (barrierCursor + 1) % workloads.size();
++        {
++            std::scoped_lock<std::mutex> cursorLock(cursorMutex);
++            barrierCursor = (barrierCursor + 1) % workloads.size();
++        }
++        cursorCondition.notify_all();
+     }
+ 
+     void WorkloadQueue::threadAdvanceWorkloadId(uint64_t newWorkloadId) {
+diff --git a/src/hle/rt64_workload_queue.h b/src/hle/rt64_workload_queue.h
+index bde2f03..c216003 100644
+--- a/src/hle/rt64_workload_queue.h
++++ b/src/hle/rt64_workload_queue.h
+@@ -5,6 +5,9 @@
+ #pragma once
+ 
+ #include <array>
++#if defined(__SWITCH__)
++#include <pthread.h>
++#endif
+ 
+ #include "common/rt64_enhancement_configuration.h"
+ #include "common/rt64_profiling_timer.h"
+@@ -71,8 +74,14 @@ namespace RT64 {
+         uint64_t lastPresentId;
+         std::mutex workloadIdMutex;
+         std::condition_variable workloadIdCondition;
++#if defined(__SWITCH__)
++        pthread_t renderThread{};
++        bool renderThreadStarted = false;
++        static void *switchRenderThreadEntry(void *argument);
++#else
+         std::thread *renderThread = nullptr;
+         std::thread *idleThread = nullptr;
++#endif
+         bool idleActive = false;
+         std::mutex idleMutex;
+         std::condition_variable idleCondition;
+diff --git a/src/render/rt64_framebuffer_renderer.cpp b/src/render/rt64_framebuffer_renderer.cpp
+index 31338ef..6c111d6 100644
+--- a/src/render/rt64_framebuffer_renderer.cpp
++++ b/src/render/rt64_framebuffer_renderer.cpp
+@@ -312,7 +312,12 @@ namespace RT64 {
+         
+         const bool createSet = (descTextureSet == nullptr) || (descTextureSet->textureCacheSize < (textureCacheSize + 1));
+         if (createSet) {
+-            descTextureSet = std::make_unique<FramebufferRendererDescriptorTextureSet>(worker->device, ((textureCacheSize + 1) * 3) / 2);
++            const uint32_t descriptorCount = ((textureCacheSize + 1) * 3) / 2;
++            descTextureSet = std::make_unique<FramebufferRendererDescriptorTextureSet>(worker->device, descriptorCount);
++#if defined(__SWITCH__)
++            // Separate 1D raw TMEM views from 2D textures so NVK never aliases descriptor types.
++            descTMEMSet = std::make_unique<FramebufferRendererDescriptorTextureSet>(worker->device, descriptorCount);
++#endif
+         }
+ 
+         if (createSet || (descriptorTextureReplacementMapEnabled != textureCacheReplacementMapEnabled)) {
+@@ -401,7 +406,11 @@ namespace RT64 {
+                     descTextureSet->setTexture(i, textureCacheTextures[i]->texture.get(), RenderTextureLayout::SHADER_READ);
+                 }
+                 else {
++#if defined(__SWITCH__)
++                    descTMEMSet->setTexture(i, textureCacheTextures[i]->tmem.get(), RenderTextureLayout::SHADER_READ);
++#else
+                     descTextureSet->setTexture(i, textureCacheTextures[i]->tmem.get(), RenderTextureLayout::SHADER_READ);
++#endif
+                 }
+             }
+ 
+@@ -482,7 +491,11 @@ namespace RT64 {
+             worker->commandList->setGraphicsPipelineLayout(rendererPipelineLayout);
+             worker->commandList->setGraphicsDescriptorSet(descCommonSet->get(), 0);
+             worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 1);
++#if defined(__SWITCH__)
++            worker->commandList->setGraphicsDescriptorSet(descTMEMSet->get(), 2);
++#else
+             worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 2);
++#endif
+             worker->commandList->setGraphicsDescriptorSet(depthState ? descRealFbSet : descDummyFbSet, 3);
+             worker->commandList->setViewports(framebuffer.viewport);
+         };
+@@ -749,7 +762,11 @@ namespace RT64 {
+         
+         Framebuffer &framebuffer = framebufferVector[framebufferCount - 1];
+         RenderDescriptorSet *descRealDepthSet = framebuffer.descRealFbSet->get();
++#if defined(__SWITCH__)
++        RenderDescriptorSet *descriptorSets[] = { descCommonSet->get(), descTextureSet->get(), descTMEMSet->get(), descRealDepthSet };
++#else
+         RenderDescriptorSet *descriptorSets[] = { descCommonSet->get(), descTextureSet->get(), descTextureSet->get(), descRealDepthSet };
++#endif
+         rtResources->updateTopLevelASResources(worker, instanceDrawCallVector, rtScene.instanceIndices);
+         rtResources->createShaderBindingTable(worker, rtState, descriptorSets, uint32_t(std::size(descriptorSets)), hitGroupVector);
+         rtResources->updateLightsBuffer(worker, rtScene);
+@@ -810,7 +827,11 @@ namespace RT64 {
+         worker->commandList->setRaytracingPipelineLayout(rtPipelineLayout);
+         worker->commandList->setRaytracingDescriptorSet(descCommonSet->get(), 0);
+         worker->commandList->setRaytracingDescriptorSet(descTextureSet->get(), 1);
++#if defined(__SWITCH__)
++        worker->commandList->setRaytracingDescriptorSet(descTMEMSet->get(), 2);
++#else
+         worker->commandList->setRaytracingDescriptorSet(descTextureSet->get(), 2);
++#endif
+         worker->commandList->setRaytracingDescriptorSet(descRealFbSet, 3);
+         worker->commandList->traceRays(rtResources->textureWidth, rtResources->textureHeight, 1, rtResources->shaderBindingTableBuffer->at(0), rtResources->shaderBindingTableInfo.groups);
+ 
+@@ -1140,7 +1161,11 @@ namespace RT64 {
+             worker->commandList->setGraphicsPipelineLayout(debugShader.pipelineLayout.get());
+             worker->commandList->setGraphicsDescriptorSet(descCommonSet->get(), 0);
+             worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 1);
++#if defined(__SWITCH__)
++            worker->commandList->setGraphicsDescriptorSet(descTMEMSet->get(), 2);
++#else
+             worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 2);
++#endif
+             worker->commandList->setGraphicsDescriptorSet(descRealFbSet, 3);
+             worker->commandList->drawInstanced(3, 1, 0, 0);
+         }
+diff --git a/src/render/rt64_framebuffer_renderer.h b/src/render/rt64_framebuffer_renderer.h
+index 3add9c3..f315f87 100644
+--- a/src/render/rt64_framebuffer_renderer.h
++++ b/src/render/rt64_framebuffer_renderer.h
+@@ -89,6 +89,9 @@ namespace RT64 {
+         RenderPipeline *postBlendDitherNoiseSubNegativePipeline = nullptr;
+         std::unique_ptr<FramebufferRendererDescriptorCommonSet> descCommonSet;
+         std::unique_ptr<FramebufferRendererDescriptorTextureSet> descTextureSet;
++#if defined(__SWITCH__)
++        std::unique_ptr<FramebufferRendererDescriptorTextureSet> descTMEMSet;
++#endif
+         std::unique_ptr<RenderTexture> dummyColorTarget;
+         std::unique_ptr<RenderTexture> dummyDepthTarget;
+         std::unique_ptr<RenderTextureView> dummyColorTargetView;
+diff --git a/src/render/rt64_raster_shader.cpp b/src/render/rt64_raster_shader.cpp
+index 721a01e..021d74e 100644
+--- a/src/render/rt64_raster_shader.cpp
++++ b/src/render/rt64_raster_shader.cpp
+@@ -406,6 +406,7 @@ namespace RT64 {
+ 
+     RasterShaderUber::RasterShaderUber(RenderDevice *device, RenderShaderFormat shaderFormat, const RenderMultisampling &multisampling, const ShaderLibrary *shaderLibrary, uint32_t threadCount) {
+         assert(device != nullptr);
++        this->device = device;
+ 
+         // Create the shaders.
+         const void *VSBlob = nullptr;
+@@ -483,13 +484,6 @@ namespace RT64 {
+             threadIndex = (threadIndex + 1) % threadCount;
+         }
+ 
+-        // Spawn the threads that will compile all the pipelines.
+-        pipelineThreads.clear();
+-        pipelineThreads.resize(pipelineThreadCreations.size());
+-        for (uint32_t i = 0; i < uint32_t(pipelineThreads.size()); i++) {
+-            pipelineThreads[i] = std::make_unique<std::thread>(&RasterShaderUber::threadCreatePipelines, this, i);
+-        }
+-
+         // Create the pipelines for post blend operations.
+         std::unique_ptr<RenderShader> postBlendAddPixelShader;
+         std::unique_ptr<RenderShader> postBlendSubPixelShader;
+@@ -552,8 +546,36 @@ namespace RT64 {
+ 
+         postBlendDesc.pixelShader = postBlendSubNegativePixelShader.get();
+         postBlendDitherNoiseSubNegativePipeline = device->createGraphicsPipeline(postBlendDesc);
++
++        // Spawn the threads that will compile all the ubershader pipelines.
++        pipelineThreads.clear();
++        pipelineThreads.resize(pipelineThreadCreations.size());
++#if defined(__SWITCH__)
++        constexpr size_t SwitchCompilerStackSize = 8U * 1024U * 1024U;
++        for (uint32_t i = 0; i < uint32_t(pipelineThreads.size()); i++) {
++            pipelineThreads[i].owner = this;
++            pipelineThreads[i].index = i;
++            pthread_attr_t attr{};
++            pthread_attr_init(&attr);
++            pthread_attr_setstacksize(&attr, SwitchCompilerStackSize);
++            pthread_create(&pipelineThreads[i].handle, &attr, &RasterShaderUber::switchPipelineThreadEntry, &pipelineThreads[i]);
++            pthread_attr_destroy(&attr);
++        }
++#else
++        for (uint32_t i = 0; i < uint32_t(pipelineThreads.size()); i++) {
++            pipelineThreads[i] = std::make_unique<std::thread>(&RasterShaderUber::threadCreatePipelines, this, i);
++        }
++#endif
+     }
+ 
++#if defined(__SWITCH__)
++    void *RasterShaderUber::switchPipelineThreadEntry(void *argument) {
++        auto *thread = static_cast<SwitchPipelineThread *>(argument);
++        thread->owner->threadCreatePipelines(thread->index);
++        return nullptr;
++    }
++#endif
++
+     RasterShaderUber::~RasterShaderUber() {
+         waitForPipelineCreation();
+     }
+@@ -581,14 +603,21 @@ namespace RT64 {
+             else {
+                 pipelines[pipelineIndex] = RasterShader::createPipeline(creation);
+             }
++            completedPipelines.fetch_add(1, std::memory_order_release);
+         }
+     }
+ 
+     void RasterShaderUber::waitForPipelineCreation() {
+         if (!pipelinesCreated) {
++#if defined(__SWITCH__)
++            for (SwitchPipelineThread &thread : pipelineThreads) {
++                pthread_join(thread.handle, nullptr);
++            }
++#else
+             for (std::unique_ptr<std::thread> &thread : pipelineThreads) {
+                 thread->join();
+             }
++#endif
+ 
+             pipelineThreads.clear();
+             pipelineThreadCreations.clear();
+diff --git a/src/render/rt64_raster_shader.h b/src/render/rt64_raster_shader.h
+index 3b991ff..14c3401 100644
+--- a/src/render/rt64_raster_shader.h
++++ b/src/render/rt64_raster_shader.h
+@@ -6,9 +6,13 @@
+ 
+ #include "rt64_shader_common.h"
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <mutex>
+ #include <thread>
++#if defined(__SWITCH__)
++#include <pthread.h>
++#endif
+ 
+ #include "re-spirv/re-spirv.h"
+ 
+@@ -78,6 +82,7 @@ namespace RT64 {
+         static const uint64_t RasterVSLibraryHash;
+         static const uint64_t RasterPSLibraryHash;
+ 
++        RenderDevice *device = nullptr;
+         std::unique_ptr<RenderPipeline> pipelines[8];
+         std::unique_ptr<RenderPipeline> postBlendDitherNoiseAddPipeline;
+         std::unique_ptr<RenderPipeline> postBlendDitherNoiseSubPipeline;
+@@ -85,9 +90,20 @@ namespace RT64 {
+         std::mutex firstPipelineMutex;
+         std::condition_variable firstPipelineCondition;
+         bool pipelinesCreated = false;
++        std::atomic<uint32_t> completedPipelines{0};
+         std::unique_ptr<RenderPipelineLayout> pipelineLayout;
+         std::vector<std::vector<PipelineCreation>> pipelineThreadCreations;
++#if defined(__SWITCH__)
++        struct SwitchPipelineThread {
++            RasterShaderUber *owner = nullptr;
++            uint32_t index = 0;
++            pthread_t handle{};
++        };
++        std::vector<SwitchPipelineThread> pipelineThreads;
++        static void *switchPipelineThreadEntry(void *argument);
++#else
+         std::vector<std::unique_ptr<std::thread>> pipelineThreads;
++#endif
+         std::unique_ptr<RenderShader> vertexShader;
+         std::unique_ptr<RenderShader> pixelShader;
+ 
+diff --git a/src/render/rt64_raster_shader_cache.cpp b/src/render/rt64_raster_shader_cache.cpp
+index bf7b669..49c12ab 100644
+--- a/src/render/rt64_raster_shader_cache.cpp
++++ b/src/render/rt64_raster_shader_cache.cpp
+@@ -6,6 +6,10 @@
+ 
+ #include "common/rt64_thread.h"
+ 
++#if defined(__SWITCH__)
++#include <type_traits>
++#endif
++
+ #define ENABLE_OPTIMIZED_SHADER_GENERATION
+ 
+ namespace RT64 {
+@@ -15,16 +19,38 @@ namespace RT64 {
+         assert(shaderCache != nullptr);
+ 
+         this->shaderCache = shaderCache;
+-
++        threadRunning = true;
++#if defined(__SWITCH__)
++        constexpr size_t SwitchCompilerStackSize = 8U * 1024U * 1024U;
++        pthread_attr_t attr{};
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, SwitchCompilerStackSize);
++        threadStarted = pthread_create(&thread, &attr, &CompilationThread::switchThreadEntry, this) == 0;
++        pthread_attr_destroy(&attr);
++#else
+         thread = std::make_unique<std::thread>(&CompilationThread::loop, this);
+-        threadRunning = false;
++#endif
+     }
+ 
++#if defined(__SWITCH__)
++    void *RasterShaderCache::CompilationThread::switchThreadEntry(void *argument) {
++        static_cast<CompilationThread *>(argument)->loop();
++        return nullptr;
++    }
++#endif
++
+     RasterShaderCache::CompilationThread::~CompilationThread() {
+         threadRunning = false;
+         shaderCache->descQueueChanged.notify_all();
++#if defined(__SWITCH__)
++        if (threadStarted) {
++            pthread_join(thread, nullptr);
++            threadStarted = false;
++        }
++#else
+         thread->join();
+         thread.reset(nullptr);
++#endif
+     }
+ 
+     void RasterShaderCache::CompilationThread::loop() {
+@@ -33,8 +59,6 @@ namespace RT64 {
+         // The shader compilation thread should have idle priority by default as the application can use the ubershader in the meantime.
+         Thread::setCurrentThreadPriority(Thread::Priority::Idle);
+ 
+-        threadRunning = true;
+-
+         while (threadRunning) {
+             ShaderDescription shaderDesc;
+             bool fromPriorityQueue = false;
+@@ -43,15 +67,21 @@ namespace RT64 {
+             {
+                 std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
+                 shaderCache->descQueueActiveCount--;
++#if defined(__SWITCH__)
++                shaderCache->descQueueIdle.notify_all();
++#endif
+                 shaderCache->descQueueChanged.wait(queueLock, [this]() {
+                     return !threadRunning || !shaderCache->descQueue.empty();
+                 });
+ 
+                 shaderCache->descQueueActiveCount++;
+-                if (!shaderCache->descQueue.empty()) {
++                if (threadRunning && !shaderCache->descQueue.empty()) {
+                     shaderDesc = shaderCache->descQueue.front();
+                     shaderCache->descQueue.pop();
+                     fromPriorityQueue = true;
++#if defined(__SWITCH__)
++                    shaderCache->activeCompilationCount++;
++#endif
+                 }
+             }
+             
+@@ -66,8 +96,23 @@ namespace RT64 {
+                     const std::unique_lock<std::mutex> lock(shaderCache->GPUShadersMutex);
+                     shaderCache->GPUShaders[shaderDesc.hash()] = std::move(newShader);
+                 }
++#if defined(__SWITCH__)
++                shaderCache->persistShaderDescription(shaderDesc);
++                {
++                    std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
++                    shaderCache->activeCompilationCount--;
++                }
++                shaderCache->descQueueIdle.notify_all();
++#endif
+             }
+         }
++#if defined(__SWITCH__)
++        {
++            std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
++            shaderCache->descQueueActiveCount--;
++        }
++        shaderCache->descQueueIdle.notify_all();
++#endif
+     }
+ 
+     // RasterShaderCache
+@@ -101,14 +146,43 @@ namespace RT64 {
+         this->device = device;
+         this->shaderFormat = shaderFormat;
+         this->multisampling = multisampling;
+-
+-        shaderUber = std::make_unique<RasterShaderUber>(device, shaderFormat, multisampling, shaderLibrary, ubershaderThreadCount);
+         usesHDR = shaderLibrary->usesHDR;
+ 
+         // Initialize the re-spirv optimizer cache.
+         if (shaderFormat == RenderShaderFormat::SPIRV) {
+             optimizerCacheSPIRV.initialize();
+         }
++
++#if defined(__SWITCH__)
++        if (descriptionCachePath.empty()) {
++            descriptionCachePath = "sdmc:/switch/snowboardkids2-recompiled/cache/rt64-raster-shaders-v1.bin";
++        }
++        if (activeSampleCount != 0) {
++            const std::scoped_lock lock(submissionMutex, GPUShadersMutex);
++            SampleCountCache &saved = sampleVariants[activeSampleCount];
++            saved.shaderUber = std::move(shaderUber);
++            saved.shaderHashes = std::move(shaderHashes);
++            saved.GPUShaders = std::move(GPUShaders);
++            shaderHashes.clear();
++            GPUShaders.clear();
++        }
++
++        activeSampleCount = multisampling.sampleCount;
++        auto variantIt = sampleVariants.find(activeSampleCount);
++        if ((variantIt != sampleVariants.end()) && (variantIt->second.shaderUber != nullptr)) {
++            const std::scoped_lock lock(submissionMutex, GPUShadersMutex);
++            shaderUber = std::move(variantIt->second.shaderUber);
++            shaderHashes = std::move(variantIt->second.shaderHashes);
++            GPUShaders = std::move(variantIt->second.GPUShaders);
++            sampleVariants.erase(variantIt);
++        }
++        else {
++            shaderUber = std::make_unique<RasterShaderUber>(device, shaderFormat, multisampling, shaderLibrary, ubershaderThreadCount);
++        }
++        loadPersistentShaderDescriptions();
++#else
++        shaderUber = std::make_unique<RasterShaderUber>(device, shaderFormat, multisampling, shaderLibrary, ubershaderThreadCount);
++#endif
+     }
+ 
+     void RasterShaderCache::submit(const ShaderDescription &desc) {
+@@ -135,6 +209,15 @@ namespace RT64 {
+     }
+     
+     void RasterShaderCache::waitForAll() {
++#if defined(__SWITCH__)
++        {
++            std::unique_lock<std::mutex> queueLock(descQueueMutex);
++            descQueue = std::queue<ShaderDescription>();
++            descQueueIdle.wait(queueLock, [this]() {
++                return activeCompilationCount == 0;
++            });
++        }
++#else
+         {
+             std::unique_lock<std::mutex> queueLock(descQueueMutex);
+             descQueue = std::queue<ShaderDescription>();
+@@ -145,6 +228,7 @@ namespace RT64 {
+             std::unique_lock<std::mutex> queueLock(descQueueMutex);
+             keepWaiting = (descQueueActiveCount > 0);
+         } while (keepWaiting);
++#endif
+     }
+ 
+     void RasterShaderCache::destroyAll() {
+@@ -179,4 +263,95 @@ namespace RT64 {
+         std::unique_lock<std::mutex> lock(GPUShadersMutex);
+         return GPUShaders.size();
+     }
++
++#if defined(__SWITCH__)
++    namespace {
++        constexpr uint64_t SwitchShaderDescCacheMagic = 0x3153485344343652ULL;
++        constexpr uint32_t SwitchShaderDescCacheVersion = 1;
++        constexpr uint32_t SwitchShaderDescCacheLimit = 4096;
++
++#pragma pack(push, 1)
++        struct SwitchShaderDescCacheHeader {
++            uint64_t magic;
++            uint32_t version;
++            uint32_t recordSize;
++        };
++        struct SwitchShaderDescCacheRecord {
++            uint64_t hash;
++            ShaderDescription description;
++        };
++#pragma pack(pop)
++        static_assert(std::is_trivially_copyable_v<ShaderDescription>);
++    }
++
++    std::pair<uint32_t, uint32_t> RasterShaderCache::warmupProgress() {
++        const std::scoped_lock lock(submissionMutex, GPUShadersMutex);
++        return { uint32_t(GPUShaders.size()), uint32_t(shaderHashes.size()) };
++    }
++
++    void RasterShaderCache::loadPersistentShaderDescriptions() {
++        if (descriptionCachePath.empty()) {
++            return;
++        }
++        std::vector<ShaderDescription> cachedDescriptions;
++        {
++            const std::unique_lock<std::mutex> cacheLock(descriptionCacheMutex);
++            persistedShaderHashes.clear();
++            std::ifstream cacheFile(descriptionCachePath, std::ios::binary);
++            SwitchShaderDescCacheHeader header{};
++            const bool validHeader = cacheFile.read(reinterpret_cast<char *>(&header), sizeof(header)) &&
++                (header.magic == SwitchShaderDescCacheMagic) &&
++                (header.version == SwitchShaderDescCacheVersion) &&
++                (header.recordSize == sizeof(SwitchShaderDescCacheRecord));
++            if (validHeader) {
++                SwitchShaderDescCacheRecord record{};
++                while ((cachedDescriptions.size() < SwitchShaderDescCacheLimit) &&
++                    cacheFile.read(reinterpret_cast<char *>(&record), sizeof(record)))
++                {
++                    record.description.maskUnusedParameters();
++                    if (record.hash == record.description.hash()) {
++                        cachedDescriptions.emplace_back(record.description);
++                        persistedShaderHashes[record.hash] = true;
++                    }
++                }
++            }
++            cacheFile.close();
++            std::error_code pathError;
++            std::filesystem::create_directories(descriptionCachePath.parent_path(), pathError);
++            std::ofstream normalizedFile(descriptionCachePath, std::ios::binary | std::ios::trunc);
++            const SwitchShaderDescCacheHeader newHeader = {
++                SwitchShaderDescCacheMagic,
++                SwitchShaderDescCacheVersion,
++                uint32_t(sizeof(SwitchShaderDescCacheRecord))
++            };
++            descriptionCacheReady = bool(normalizedFile.write(reinterpret_cast<const char *>(&newHeader), sizeof(newHeader)));
++            for (const ShaderDescription &description : cachedDescriptions) {
++                const SwitchShaderDescCacheRecord record = { description.hash(), description };
++                descriptionCacheReady = descriptionCacheReady && bool(normalizedFile.write(reinterpret_cast<const char *>(&record), sizeof(record)));
++            }
++            normalizedFile.flush();
++        }
++        for (const ShaderDescription &description : cachedDescriptions) {
++            submit(description);
++        }
++    }
++
++    void RasterShaderCache::persistShaderDescription(const ShaderDescription &desc) {
++        if (descriptionCachePath.empty()) {
++            return;
++        }
++        const uint64_t shaderHash = desc.hash();
++        const std::unique_lock<std::mutex> cacheLock(descriptionCacheMutex);
++        bool &alreadyPersisted = persistedShaderHashes[shaderHash];
++        if (alreadyPersisted || !descriptionCacheReady) {
++            return;
++        }
++        const SwitchShaderDescCacheRecord record = { shaderHash, desc };
++        std::ofstream cacheFile(descriptionCachePath, std::ios::binary | std::ios::app);
++        if (cacheFile.write(reinterpret_cast<const char *>(&record), sizeof(record))) {
++            cacheFile.flush();
++            alreadyPersisted = true;
++        }
++    }
++#endif
+ };
+\ No newline at end of file
+diff --git a/src/render/rt64_raster_shader_cache.h b/src/render/rt64_raster_shader_cache.h
+index 5c40c18..5d333d6 100644
+--- a/src/render/rt64_raster_shader_cache.h
++++ b/src/render/rt64_raster_shader_cache.h
+@@ -12,6 +12,10 @@
+ #include <queue>
+ #include <thread>
+ #include <unordered_map>
++#include <utility>
++#if defined(__SWITCH__)
++#include <pthread.h>
++#endif
+ 
+ #include "rt64_raster_shader.h"
+ 
+@@ -19,7 +23,13 @@ namespace RT64 {
+     struct RasterShaderCache {
+         struct CompilationThread {
+             RasterShaderCache *shaderCache;
++#if defined(__SWITCH__)
++            pthread_t thread{};
++            bool threadStarted = false;
++            static void *switchThreadEntry(void *argument);
++#else
+             std::unique_ptr<std::thread> thread;
++#endif
+             std::atomic<bool> threadRunning;
+ 
+             CompilationThread(RasterShaderCache *shaderCache);
+@@ -35,9 +45,29 @@ namespace RT64 {
+         std::mutex descQueueMutex;
+         int32_t descQueueActiveCount = 0;
+         std::condition_variable descQueueChanged;
++#if defined(__SWITCH__)
++        std::condition_variable descQueueIdle;
++        uint32_t activeCompilationCount = 0;
++#endif
+         std::unordered_map<uint64_t, bool> shaderHashes;
+         std::unordered_map<uint64_t, std::unique_ptr<RasterShader>> GPUShaders;
+         std::mutex GPUShadersMutex;
++#if defined(__SWITCH__)
++        struct SampleCountCache {
++            std::unique_ptr<RasterShaderUber> shaderUber;
++            std::unordered_map<uint64_t, bool> shaderHashes;
++            std::unordered_map<uint64_t, std::unique_ptr<RasterShader>> GPUShaders;
++        };
++        std::unordered_map<uint32_t, SampleCountCache> sampleVariants;
++        uint32_t activeSampleCount = 0;
++        std::filesystem::path descriptionCachePath;
++        std::mutex descriptionCacheMutex;
++        std::unordered_map<uint64_t, bool> persistedShaderHashes;
++        bool descriptionCacheReady = false;
++        void loadPersistentShaderDescriptions();
++        void persistShaderDescription(const ShaderDescription &desc);
++        std::pair<uint32_t, uint32_t> warmupProgress();
++#endif
+         std::list<std::unique_ptr<CompilationThread>> compilationThreads;
+         uint32_t threadCount;
+         uint32_t ubershaderThreadCount;
+diff --git a/src/render/rt64_texture_cache.cpp b/src/render/rt64_texture_cache.cpp
+index 0848f3e..e52c044 100644
+--- a/src/render/rt64_texture_cache.cpp
++++ b/src/render/rt64_texture_cache.cpp
+@@ -29,6 +29,160 @@ namespace RT64 {
+     static const uint32_t TextureDataPitchAlignment = 256;
+     static const uint32_t TextureDataPlacementAlignment = 512;
+ 
++#if defined(__SWITCH__)
++    static uint8_t switchLoadTMEM(const TextureUpload &upload, uint32_t relativeAddress, uint32_t addressMask, uint32_t orAddress, bool oddRow, uint32_t textureStart, uint32_t rowSize) {
++        uint32_t finalAddress = textureStart + relativeAddress;
++        if (oddRow && (rowSize > 0)) {
++            const uint32_t rowStart = (relativeAddress / rowSize) * rowSize;
++            const uint32_t wordIndex = (relativeAddress - rowStart) / 4;
++            finalAddress = textureStart + rowStart + ((wordIndex ^ 1U) * 4) + (relativeAddress & 3U);
++        }
++        const uint32_t byteAddress = ((finalAddress & addressMask) | orAddress) & 0xFFFU;
++        return (byteAddress < upload.bytesTMEM.size()) ? upload.bytesTMEM[byteAddress] : 0;
++    }
++
++    static void switchStoreRGBA16(uint16_t value, uint8_t *destination) {
++        const uint8_t red = uint8_t((value >> 11) & 0x1F);
++        const uint8_t green = uint8_t((value >> 6) & 0x1F);
++        const uint8_t blue = uint8_t((value >> 1) & 0x1F);
++        destination[0] = uint8_t((red << 3) | (red >> 2));
++        destination[1] = uint8_t((green << 3) | (green >> 2));
++        destination[2] = uint8_t((blue << 3) | (blue >> 2));
++        destination[3] = (value & 1U) ? 0xFF : 0;
++    }
++
++    static void switchStoreIA16(uint16_t value, uint8_t *destination) {
++        const uint8_t intensity = uint8_t(value >> 8);
++        destination[0] = intensity;
++        destination[1] = intensity;
++        destination[2] = intensity;
++        destination[3] = uint8_t(value);
++    }
++
++    static void switchDecodeTMEMToBuffer(const TextureUpload &upload, uint8_t *dstBase, uint32_t dstRowPitch) {
++        const uint32_t format = upload.loadTile.fmt;
++        const uint32_t size = upload.loadTile.siz;
++        const uint32_t textureStart = uint32_t(upload.loadTile.tmem) << 3;
++        const uint32_t rowSize = uint32_t(upload.loadTile.line) << 3;
++        const bool isRGBA32 = (format == G_IM_FMT_RGBA) && (size == G_IM_SIZ_32b);
++        const bool usesTLUT = upload.tlut > 0;
++        const uint32_t tmemShift = isRGBA32 ? 2U : size;
++        const uint32_t addressMask = (isRGBA32 || usesTLUT) ? 0x7FFU : 0xFFFU;
++
++        for (uint32_t y = 0; y < upload.height; y++) {
++            const bool oddRow = (y & 1U) != 0;
++            uint8_t *rowDst = dstBase + size_t(y) * dstRowPitch;
++            for (uint32_t x = 0; x < upload.width; x++) {
++                const bool oddColumn = (x & 1U) != 0;
++                const uint32_t pixelAddress = (y * rowSize) + ((x << tmemShift) >> 1);
++                const uint8_t value0 = switchLoadTMEM(upload, pixelAddress, addressMask, 0, oddRow, textureStart, rowSize);
++                const uint8_t value1 = switchLoadTMEM(upload, pixelAddress + 1, addressMask, 0, oddRow, textureStart, rowSize);
++                const uint8_t value4 = uint8_t((value0 >> (oddColumn ? 0 : 4)) & 0xF);
++                uint8_t *destination = rowDst + size_t(x) * 4;
++
++                if (usesTLUT) {
++                    const uint32_t paletteAddress = (size == G_IM_SIZ_4b)
++                        ? 0x800U + (uint32_t(upload.loadTile.palette) << 7) + (uint32_t(value4) << 3)
++                        : 0x800U + (uint32_t(value0) << 3);
++                    const uint16_t paletteValue = uint16_t(switchLoadTMEM(upload, paletteAddress, 0xFFFU, 0, false, 0, rowSize) << 8)
++                        | switchLoadTMEM(upload, paletteAddress + 1, 0xFFFU, 0, false, 0, rowSize);
++                    if (upload.tlut == G_TT_RGBA16) {
++                        switchStoreRGBA16(paletteValue, destination);
++                    }
++                    else if (upload.tlut == G_TT_IA16) {
++                        switchStoreIA16(paletteValue, destination);
++                    }
++                    else {
++                        destination[0] = destination[1] = destination[2] = 0;
++                        destination[3] = 0xFF;
++                    }
++                    continue;
++                }
++
++                const uint32_t pixelAddress2 = isRGBA32 ? pixelAddress : pixelAddress + 2;
++                const uint32_t orAddress = isRGBA32 ? 0x800U : 0;
++                const uint8_t value2 = switchLoadTMEM(upload, pixelAddress2, addressMask, orAddress, oddRow, textureStart, rowSize);
++                const uint8_t value3 = switchLoadTMEM(upload, pixelAddress2 + 1, addressMask, orAddress, oddRow, textureStart, rowSize);
++
++                switch (size) {
++                case G_IM_SIZ_4b:
++                    if (format == G_IM_FMT_IA) {
++                        uint8_t intensity = value4 & 0xE;
++                        intensity = uint8_t((intensity << 4) | (intensity << 1) | (intensity >> 2));
++                        destination[0] = destination[1] = destination[2] = intensity;
++                        destination[3] = (value4 & 1U) ? 0xFF : 0;
++                    }
++                    else if ((format == G_IM_FMT_I) || (format == G_IM_FMT_RGBA)) {
++                        destination[0] = destination[1] = destination[2] = destination[3] = uint8_t(value4 * 0x11U);
++                    }
++                    else if (format == G_IM_FMT_CI) {
++                        destination[0] = destination[1] = destination[2] = destination[3] = uint8_t((uint32_t(upload.loadTile.palette) << 4) | value4);
++                    }
++                    else {
++                        destination[0] = destination[1] = destination[2] = 0;
++                        destination[3] = 0xFF;
++                    }
++                    break;
++                case G_IM_SIZ_8b:
++                    if (format == G_IM_FMT_IA) {
++                        const uint8_t intensity = uint8_t((value0 & 0xF0U) | (value0 >> 4));
++                        destination[0] = destination[1] = destination[2] = intensity;
++                        destination[3] = uint8_t((value0 << 4) | (value0 & 0xFU));
++                    }
++                    else if ((format == G_IM_FMT_I) || (format == G_IM_FMT_RGBA) || (format == G_IM_FMT_CI)) {
++                        destination[0] = destination[1] = destination[2] = destination[3] = value0;
++                    }
++                    else {
++                        destination[0] = destination[1] = destination[2] = 0;
++                        destination[3] = 0xFF;
++                    }
++                    break;
++                case G_IM_SIZ_16b:
++                    if (format == G_IM_FMT_RGBA) {
++                        switchStoreRGBA16(uint16_t(value0 << 8) | value1, destination);
++                    }
++                    else if (format == G_IM_FMT_IA) {
++                        switchStoreIA16(uint16_t(value0 << 8) | value1, destination);
++                    }
++                    else if ((format == G_IM_FMT_CI) || (format == G_IM_FMT_I)) {
++                        destination[0] = value0;
++                        destination[1] = value1;
++                        destination[2] = value0;
++                        destination[3] = value1;
++                    }
++                    else {
++                        destination[0] = destination[1] = destination[2] = 0;
++                        destination[3] = 0xFF;
++                    }
++                    break;
++                case G_IM_SIZ_32b:
++                    if (format == G_IM_FMT_RGBA) {
++                        destination[0] = value0;
++                        destination[1] = value1;
++                        destination[2] = value2;
++                        destination[3] = value3;
++                    }
++                    else if ((format == G_IM_FMT_CI) || (format == G_IM_FMT_IA) || (format == G_IM_FMT_I)) {
++                        destination[0] = oddColumn ? value0 : value2;
++                        destination[1] = oddColumn ? value1 : value3;
++                        destination[2] = oddColumn ? value0 : value2;
++                        destination[3] = oddColumn ? value1 : value3;
++                    }
++                    else {
++                        destination[0] = destination[1] = destination[2] = 0;
++                        destination[3] = 0xFF;
++                    }
++                    break;
++                default:
++                    destination[0] = destination[1] = destination[2] = 0;
++                    destination[3] = 0xFF;
++                    break;
++                }
++            }
++        }
++    }
++#endif
++
+     ReplacementMap::ReplacementMap() {
+         // Empty constructor.
+     }
+@@ -980,6 +1134,18 @@ namespace RT64 {
+         std::vector<RenderTextureBarrier> beforeDecodeBarriers;
+         std::vector<RenderTextureBarrier> afterDecodeBarriers;
+         std::vector<uint8_t> replacementBytes;
++#if defined(__SWITCH__)
++        std::unique_ptr<RenderBuffer> switchStagingBuffer;
++        uint64_t switchStagingSize = 0;
++        struct SwitchDecodedCopy {
++            RenderTexture *texture = nullptr;
++            uint64_t offset = 0;
++            uint32_t width = 0;
++            uint32_t height = 0;
++            uint32_t rowWidth = 0;
++        };
++        std::vector<SwitchDecodedCopy> switchDecodedCopies;
++#endif
+ 
+         while (uploadThreadRunning) {
+             resolvedPathQueueCopy.clear();
+@@ -996,7 +1162,13 @@ namespace RT64 {
+                 });
+ 
+                 if (!uploadQueue.empty()) {
++#if defined(__SWITCH__)
++                    constexpr size_t SwitchUploadBatchLimit = 16;
++                    const size_t batchSize = std::min(uploadQueue.size(), SwitchUploadBatchLimit);
++                    queueCopy.assign(uploadQueue.begin(), uploadQueue.begin() + batchSize);
++#else
+                     queueCopy = uploadQueue;
++#endif
+                 }
+ 
+                 if (!resolvedPathQueue.empty()) {
+@@ -1040,8 +1212,163 @@ namespace RT64 {
+             }
+ 
+             if (!queueCopy.empty() || !resolvedPathQueueCopy.empty() || !afterDecodeBarriers.empty()) {
+-                // Create new upload buffers and descriptor heaps to fill out the required size.
+                 const size_t queueSize = queueCopy.size();
++#if defined(__SWITCH__)
++                // Decode TMEM on CPU directly into one reusable UPLOAD staging buffer and
++                // upload all decoded 2D textures + raw 1D TMEM buffers in a single GPU submit.
++                const uint64_t TMEMSize = 0x1000;
++                {
++                    std::unique_lock queueLock(uploadResourcePoolMutex);
++                    for (size_t i = tmemUploadResources.size(); i < queueSize; i++) {
++                        tmemUploadResources.emplace_back(uploadResourcePool->createBuffer(RenderBufferDesc::UploadBuffer(TMEMSize)));
++                    }
++                }
++
++                textureMapAdditions.clear();
++                switchDecodedCopies.clear();
++                uint64_t totalDecodedBytes = 0;
++                for (size_t i = 0; i < queueSize; i++) {
++                    const TextureUpload &upload = queueCopy[i];
++                    if (upload.decodeTMEM) {
++                        const uint32_t rowPitch = nextSizeAlignedTo(upload.width * 4U, TextureDataPitchAlignment);
++                        totalDecodedBytes = nextSizeAlignedTo(totalDecodedBytes, uint64_t(TextureDataPlacementAlignment));
++                        totalDecodedBytes += uint64_t(rowPitch) * upload.height;
++                    }
++                }
++
++                uint8_t *stagingMapped = nullptr;
++                if (totalDecodedBytes > 0) {
++                    if ((switchStagingBuffer == nullptr) || (switchStagingSize < totalDecodedBytes)) {
++                        switchStagingSize = std::max(totalDecodedBytes, uint64_t(512U * 1024U));
++                        switchStagingBuffer = directWorker->device->createBuffer(RenderBufferDesc::UploadBuffer(switchStagingSize));
++                    }
++                    stagingMapped = static_cast<uint8_t *>(switchStagingBuffer->map());
++                }
++
++                uint64_t stagingOffset = 0;
++                for (size_t i = 0; i < queueSize; i++) {
++                    const TextureUpload &upload = queueCopy[i];
++                    Texture *newTexture = new Texture();
++                    newTexture->creationFrame = upload.creationFrame;
++                    newTexture->width = upload.width;
++                    newTexture->height = upload.height;
++                    newTexture->bytesTMEM = upload.bytesTMEM;
++                    newTexture->loadTile = upload.loadTile;
++                    newTexture->tlut = upload.tlut;
++                    newTexture->decodeTMEM = upload.decodeTMEM;
++                    textureMapAdditions.emplace_back(TextureMapAddition{ upload.hash, newTexture });
++
++                    if (upload.decodeTMEM) {
++                        newTexture->format = RenderFormat::R8G8B8A8_UNORM;
++                        newTexture->texture = directWorker->device->createTexture(RenderTextureDesc::Texture2D(upload.width, upload.height, 1, newTexture->format));
++                        const uint32_t rowPitch = nextSizeAlignedTo(upload.width * 4U, TextureDataPitchAlignment);
++                        stagingOffset = nextSizeAlignedTo(stagingOffset, uint64_t(TextureDataPlacementAlignment));
++                        switchDecodeTMEMToBuffer(upload, stagingMapped + stagingOffset, rowPitch);
++                        beforeCopyBarriers.emplace_back(newTexture->texture.get(), RenderTextureLayout::COPY_DEST);
++                        afterDecodeBarriers.emplace_back(newTexture->texture.get(), RenderTextureLayout::SHADER_READ);
++                        switchDecodedCopies.push_back(SwitchDecodedCopy{ newTexture->texture.get(), stagingOffset, upload.width, upload.height, rowPitch / 4U });
++                        stagingOffset += uint64_t(rowPitch) * upload.height;
++                    }
++                    else {
++                        newTexture->format = RenderFormat::R8_UINT;
++                        newTexture->tmem = directWorker->device->createTexture(RenderTextureDesc::Texture1D(std::max(uint32_t(upload.bytesTMEM.size()), 1U), 1, newTexture->format));
++                        if (!upload.bytesTMEM.empty()) {
++                            void *dstData = tmemUploadResources[i]->map();
++                            memcpy(dstData, upload.bytesTMEM.data(), upload.bytesTMEM.size());
++                            tmemUploadResources[i]->unmap();
++                        }
++                        beforeCopyBarriers.emplace_back(newTexture->tmem.get(), RenderTextureLayout::COPY_DEST);
++                        afterDecodeBarriers.emplace_back(newTexture->tmem.get(), RenderTextureLayout::SHADER_READ);
++                    }
++
++                    addResolvedPaths(upload.hash, upload.width, upload.height, upload.tlut, upload.loadTile, upload.bytesTMEM, upload.decodeTMEM, resolvedPathQueueCopy);
++                }
++
++                if (stagingMapped != nullptr) {
++                    const RenderRange writtenRange(0, stagingOffset);
++                    switchStagingBuffer->unmap(0, &writtenRange);
++                }
++
++                directWorker->commandList->begin();
++                if (!beforeCopyBarriers.empty()) {
++                    directWorker->commandList->barriers(RenderBarrierStage::COPY, beforeCopyBarriers);
++                }
++
++                for (const SwitchDecodedCopy &copy : switchDecodedCopies) {
++                    directWorker->commandList->copyTextureRegion(
++                        RenderTextureCopyLocation::Subresource(copy.texture),
++                        RenderTextureCopyLocation::PlacedFootprint(switchStagingBuffer.get(), RenderFormat::R8G8B8A8_UNORM, copy.width, copy.height, 1, copy.rowWidth, copy.offset)
++                    );
++                }
++
++                for (size_t i = 0; i < queueSize; i++) {
++                    const TextureUpload &upload = queueCopy[i];
++                    if (!upload.decodeTMEM && !upload.bytesTMEM.empty()) {
++                        const uint32_t byteCount = uint32_t(upload.bytesTMEM.size());
++                        directWorker->commandList->copyTextureRegion(
++                            RenderTextureCopyLocation::Subresource(textureMapAdditions[i].texture->tmem.get()),
++                            RenderTextureCopyLocation::PlacedFootprint(tmemUploadResources[i].get(), RenderFormat::R8_UINT, byteCount, 1, 1, byteCount)
++                        );
++                    }
++                }
++
++                replacementMapAdditions.clear();
++                for (const ReplacementResolvedPath &resolvedPath : resolvedPathQueueCopy) {
++                    Texture *replacementTexture = textureMap.replacementMap.getFromRelativePath(resolvedPath.fileSystemIndex, resolvedPath.relativePath);
++                    Texture *lowMipCacheTexture = nullptr;
++                    if ((replacementTexture == nullptr) && (resolvedPath.resolvedOperation == ReplacementOperation::Stream)) {
++                        auto lowMipCacheIt = textureMap.replacementMap.lowMipCacheTextures.find(resolvedPath.relativePath);
++                        if (lowMipCacheIt != textureMap.replacementMap.lowMipCacheTextures.end()) {
++                            lowMipCacheTexture = lowMipCacheIt->second.texture;
++                            if (!lowMipCacheIt->second.transitioned) {
++                                afterDecodeBarriers.emplace_back(lowMipCacheTexture->texture.get(), RenderTextureLayout::SHADER_READ);
++                                lowMipCacheIt->second.transitioned = true;
++                            }
++                        }
++                    }
++                    if (replacementTexture == nullptr) {
++                        if (resolvedPath.resolvedOperation == ReplacementOperation::Stream) {
++#                           if !ONLY_USE_LOW_MIP_CACHE
++                            auto &streamSet = textureMap.replacementMap.fileSystemStreamSets[resolvedPath.fileSystemIndex];
++                            if (streamSet.find(resolvedPath.relativePath) == streamSet.end()) {
++                                streamSet.insert(resolvedPath.relativePath);
++                                streamDescStackMutex.lock();
++                                streamDescStack.push(StreamDescription(resolvedPath.fileSystemIndex, resolvedPath.relativePath, false));
++                                streamDescStackMutex.unlock();
++                                streamDescStackChanged.notify_all();
++                            }
++#                           endif
++                            textureMap.replacementMap.fileSystemStreamResolvedPaths[resolvedPath.fileSystemIndex].emplace(resolvedPath.relativePath, resolvedPath);
++                            replacementTexture = lowMipCacheTexture;
++                        }
++                        else if (textureMap.replacementMap.fileSystems[resolvedPath.fileSystemIndex]->load(resolvedPath.relativePath, replacementBytes)) {
++                            replacementUploadResources.emplace_back();
++                            replacementTexture = TextureCache::loadTextureFromBytes(directWorker->device, directWorker->commandList.get(), replacementBytes, replacementUploadResources.back());
++                            textureMapMutex.lock();
++                            textureMap.replacementMap.addLoadedTexture(replacementTexture, resolvedPath.fileSystemIndex, resolvedPath.relativePath, true);
++                            textureMapMutex.unlock();
++                            afterDecodeBarriers.emplace_back(replacementTexture->texture.get(), RenderTextureLayout::SHADER_READ);
++                        }
++                    }
++                    if (replacementTexture != nullptr) {
++                        bool referenceCounted = (resolvedPath.resolvedOperation != ReplacementOperation::Preload) && (replacementTexture != lowMipCacheTexture);
++                        replacementMapAdditions.emplace_back(ReplacementMapAddition{ resolvedPath.textureHash, replacementTexture, resolvedPath.resolvedShift, referenceCounted });
++                    }
++                }
++
++                if (!afterDecodeBarriers.empty()) {
++                    directWorker->commandList->barriers(RenderBarrierStage::GRAPHICS_AND_COMPUTE, afterDecodeBarriers);
++                }
++
++                directWorker->commandList->end();
++                if (!beforeCopyBarriers.empty() || !afterDecodeBarriers.empty() || !replacementUploadResources.empty()) {
++                    directWorker->execute();
++                    directWorker->wait();
++                }
++
++                replacementUploadResources.clear();
++#else
++                // Create new upload buffers and descriptor heaps to fill out the required size.
+                 const uint64_t TMEMSize = 0x1000;
+                 {
+                     std::unique_lock queueLock(uploadResourcePoolMutex);
+@@ -1230,6 +1557,7 @@ namespace RT64 {
+ 
+                 // Delete all the resources used during the upload of replacements.
+                 replacementUploadResources.clear();
++#endif
+                 
+                 // Add all the textures to the map once they're ready.
+                 {
+diff --git a/src/shaders/RSPVertexTestZCS.hlsl b/src/shaders/RSPVertexTestZCS.hlsl
+index 71fcaed..a935c71 100644
+--- a/src/shaders/RSPVertexTestZCS.hlsl
++++ b/src/shaders/RSPVertexTestZCS.hlsl
+@@ -27,7 +27,20 @@ float sampleBackgroundDepth(int2 pixelPos, uint sampleIndex) {
+ void CSMain() {
+     float4 pixelPos = screenPos[gConstants.vertexIndex];
+     int2 pixelPosInt = pixelPos.xy * gConstants.resolutionScale;
+-    float pixelDepth = sampleBackgroundDepth(pixelPosInt, 0);
++    uint depthWidth = 0;
++    uint depthHeight = 0;
++#if defined(MULTISAMPLING)
++    uint depthSamples = 0;
++    gBackgroundDepth.GetDimensions(depthWidth, depthHeight, depthSamples);
++#else
++    gBackgroundDepth.GetDimensions(depthWidth, depthHeight);
++#endif
++    float pixelDepth = 0.0f;
++    if ((pixelPosInt.x >= 0) && (pixelPosInt.y >= 0) &&
++        (pixelPosInt.x < int(depthWidth)) && (pixelPosInt.y < int(depthHeight)))
++    {
++        pixelDepth = sampleBackgroundDepth(pixelPosInt, 0);
++    }
+     if (pixelDepth <= pixelPos.z) {
+         for (uint i = 0; i < gConstants.indexCount; i++) {
+             dstFaceIndices[gConstants.dstIndexStart + i] = gConstants.vertexIndex;

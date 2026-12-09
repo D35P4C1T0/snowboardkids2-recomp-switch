@@ -76,3 +76,9 @@ gamecontrollerdb.txt
 patches/audio_jp
 patches/audio_us
 patches/audio_eu
+
+# Switch homebrew build outputs & Python bytecode
+!scripts/build-*.sh
+*.nro
+*.nacp
+__pycache__/

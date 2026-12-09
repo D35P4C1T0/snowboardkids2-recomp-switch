@@ -161,7 +161,8 @@ RECOMP_PATCH void processDisplayFrameUpdate(void) {
         // @recomp Include the current framebuffer's clear in the merged display list.
         initMsg = (GraphicsTask*) ((u8*) gDisplayBufferMsgs + (gCurrentDisplayBufferIndex * sizeof(DisplayBufferTask)));
 
-        mergedDL = (Gfx*) graphicsAlloc(48 * (s32) sizeof(Gfx));
+        // 4 fixed commands (enable, init list, full sync, end) + 3 per group.
+        mergedDL = (Gfx*) graphicsAlloc((4 + (groupCount * 3)) * (s32) sizeof(Gfx));
         mergedGfx = mergedDL;
         gEXEnable(mergedGfx++);
         gSPDisplayList(mergedGfx++, initMsg->task.t.data_ptr);
@@ -188,8 +189,20 @@ RECOMP_PATCH void processDisplayFrameUpdate(void) {
                     mergedGfx = gfx;
                     gFrameBufferFlags[gCurrentDoubleBufferIndex] = 1;
                 } else {
+                    GraphicsTask* msg = node->graphicsTask;
+                    Gfx* enabledDL = (Gfx*) graphicsAlloc(3 * (s32) sizeof(Gfx));
+                    Gfx* enabledGfx = enabledDL;
+
+                    // RT64 clears its extended dispatcher at every full sync; re-enable it
+                    // for standalone S2DEX2/F3DEX2 tasks so extended opcodes are honored.
+                    gEXEnable(enabledGfx++);
+                    gSPDisplayList(enabledGfx++, msg->task.t.data_ptr);
+                    gSPEndDisplayList(enabledGfx++);
+                    msg->task.t.data_ptr = (u64*) enabledDL;
+                    msg->task.t.data_size = (u32) ((u8*) enabledGfx - (u8*) enabledDL);
+
                     gFrameBufferFlags[gCurrentDoubleBufferIndex] = 1;
-                    submitDisplayTask((OSMesg) node->graphicsTask);
+                    submitDisplayTask((OSMesg) msg);
                 }
             }
             node = node->renderNext;

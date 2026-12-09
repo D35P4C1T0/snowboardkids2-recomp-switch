@@ -1,0 +1,177 @@
+name: Switch Build
+
+on:
+  push:
+    branches:
+      - 'switch-port*'
+  pull_request:
+    branches:
+      - 'switch-port*'
+  workflow_dispatch:
+    inputs:
+      game_version:
+        description: 'Optional GAME_VERSION override (e.g. 2.0.2+switch)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-switch:
+    name: Nintendo Switch NRO & SD Package
+    runs-on: ubuntu-latest
+    env:
+      GAME_VERSION: ${{ inputs.game_version || '' }}
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Initialize public submodules
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+      - name: Restore cached Switch NVK package
+        id: cache-nvk
+        uses: actions/cache@v4
+        with:
+          path: build/switch/nvk/source/nvk-switch
+          key: switch-nvk-v1-${{ hashFiles('scripts/build-switch-nvk.sh', 'switch/nvk/switch-nvk-build.patch') }}
+
+      - name: Build Switch NVK static Vulkan driver
+        if: steps.cache-nvk.outputs.cache-hit != 'true'
+        run: ./scripts/build-switch-nvk.sh
+
+      - name: Prepare disposable Switch dependencies and verify patches
+        run: |
+          ./scripts/prepare-switch-dependencies.sh build/switch/deps
+          ./scripts/apply-switch-patches.sh build/switch/deps --check
+
+      - name: Obtain build-time ROM for static recompilation (if configured)
+        id: rom
+        env:
+          SK2_ROM_URL: ${{ secrets.SK2_ROM_URL }}
+          SK2_ROM_AUTH_HEADER: ${{ secrets.SK2_ROM_AUTH_HEADER }}
+          PRIVATE_REPO_ACCESS: ${{ secrets.PRIVATE_REPO_ACCESS }}
+          BASEROM_KEY: ${{ secrets.BASEROM_KEY }}
+          BASEROM_TOKEN: ${{ secrets.BASEROM_TOKEN }}
+          BASEROM_REPO: ${{ vars.BASEROM_REPO }}
+          BASEROM_PATH: ${{ vars.BASEROM_PATH }}
+        run: |
+          set -euo pipefail
+          # Runtime builds are strictly bring-your-own-ROM: the packaged ZIP never
+          # contains snowboardkids2.z64. The ROM is only needed ephemerally here so
+          # N64Recomp and RSPRecomp can emit RecompiledFuncs/ and rsp/aspMain.cpp.
+          if [ -n "${SK2_ROM_URL}" ]; then
+            if [ -n "${SK2_ROM_AUTH_HEADER}" ]; then
+              curl --fail --silent --show-error --location \
+                -H "${SK2_ROM_AUTH_HEADER}" \
+                -o snowboardkids2.z64 \
+                "${SK2_ROM_URL}"
+            else
+              curl --fail --silent --show-error --location \
+                -o snowboardkids2.z64 \
+                "${SK2_ROM_URL}"
+            fi
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${PRIVATE_REPO_ACCESS}" ] && [ -n "${BASEROM_KEY}" ]; then
+            repo="${BASEROM_REPO:-cdlewis/snowboardkids2-private}"
+            git clone --depth 1 "https://x-access-token:${PRIVATE_REPO_ACCESS}@github.com/${repo}.git" baserom
+            gpg --quiet --batch --yes --decrypt \
+              --passphrase "${BASEROM_KEY}" \
+              --output snowboardkids2.z64 \
+              "baserom/${BASEROM_PATH:-snowboardkids2.z64.gpg}"
+            rm -rf baserom
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${BASEROM_TOKEN}" ] && [ -n "${BASEROM_REPO}" ]; then
+            git clone --depth 1 "https://x-access-token:${BASEROM_TOKEN}@github.com/${BASEROM_REPO}.git" baserom
+            cp "baserom/${BASEROM_PATH:-snowboardkids2.z64}" snowboardkids2.z64
+            rm -rf baserom
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "No build-time ROM secret configured; running ROM-free verification only."
+          fi
+
+      - name: Build host tools and MIPS patches (ROM-free verification)
+        if: steps.rom.outputs.available != 'true'
+        run: |
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            devkitpro/devkita64 \
+            bash -lc '
+              set -euo pipefail
+              git config --global --add safe.directory "*"
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential cmake ninja-build clang lld python3 python3-yaml git pkg-config
+              ./scripts/build-host-tools.sh
+              make -C patches CC=clang LD=ld.lld
+            '
+
+      - name: Build Switch NRO and bring-your-own-ROM SD package
+        if: steps.rom.outputs.available == 'true'
+        run: |
+          VERSION="${GAME_VERSION}"
+          if [ -z "${VERSION}" ] && ! git tag --merged HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            VERSION="2.0.2+$(git rev-parse HEAD | tail -c 5)"
+          fi
+          docker run --rm \
+            -e GAME_VERSION="${VERSION}" \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            devkitpro/devkita64 \
+            bash -lc '
+              set -euo pipefail
+              git config --global --add safe.directory "*"
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential cmake ninja-build clang lld python3 python3-yaml git pkg-config
+              dkp-pacman -Sy --noconfirm --needed switch-sdl2 switch-freetype
+              ./scripts/switch-build.sh
+            '
+
+      - name: Scrub ephemeral ROM and verify bring-your-own-ROM ZIP
+        if: steps.rom.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          rm -f snowboardkids2.z64
+          if unzip -l build/switch/full/snowboardkids2-switch.zip | grep -i '\.z64'; then
+            echo "Refusing to upload package containing ROM data." >&2
+            exit 1
+          fi
+          ls -lh build/switch/full/snowboardkids2-recompiled.nro build/switch/full/snowboardkids2-switch.zip
+
+      - name: Upload bring-your-own-ROM Switch ZIP artifact
+        if: steps.rom.outputs.available == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: snowboardkids2-switch
+          path: build/switch/full/snowboardkids2-switch.zip
+          if-no-files-found: error
+
+      - name: Write job summary when ROM secret is not configured
+        if: steps.rom.outputs.available != 'true'
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### Switch CI Verification Completed (Bring-Your-Own-ROM)
+
+          - Patched Switch dependencies verified cleanly (`apply-switch-patches.sh --check`)
+          - Switch NVK static Vulkan driver (`libvulkan.a`) built/cached
+          - Host tools (`N64Recomp`, `RSPRecomp`, `file_to_c`) and MIPS patches (`patches/patches.elf`) built cleanly
+
+          To also compile `snowboardkids2-recompiled.nro` and upload the ROM-free `snowboardkids2-switch.zip` artifact in GitHub Actions, configure **one** of these build-time ROM sources in **Settings → Secrets and variables → Actions** (the ROM is only used ephemerally to generate `RecompiledFuncs/` and is never included in the uploaded ZIP):
+
+          1. **`SK2_ROM_URL` secret** (plus optional `SK2_ROM_AUTH_HEADER` secret) pointing to your `snowboardkids2.z64`
+          2. **`BASEROM_REPO` variable + `BASEROM_TOKEN` secret** pointing to a private repo containing `snowboardkids2.z64`
+          3. **`PRIVATE_REPO_ACCESS` + `BASEROM_KEY` secrets** (plus optional `BASEROM_REPO` variable) matching upstream's GPG-encrypted baserom setup
+          EOF

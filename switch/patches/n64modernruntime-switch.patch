@@ -1,0 +1,589 @@
+diff --git a/librecomp/CMakeLists.txt b/librecomp/CMakeLists.txt
+index 716d48b..84f422f 100644
+--- a/librecomp/CMakeLists.txt
++++ b/librecomp/CMakeLists.txt
+@@ -63,5 +63,9 @@ endif()
+ add_subdirectory(${PROJECT_SOURCE_DIR}/../thirdparty/miniz ${CMAKE_CURRENT_BINARY_DIR}/miniz)
+ add_subdirectory(${PROJECT_SOURCE_DIR}/../N64Recomp ${CMAKE_CURRENT_BINARY_DIR}/N64Recomp EXCLUDE_FROM_ALL)
+ 
+-target_link_libraries(librecomp PRIVATE ultramodern N64Recomp LiveRecomp)
++if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
++    target_link_libraries(librecomp PRIVATE ultramodern N64Recomp)
++else()
++    target_link_libraries(librecomp PRIVATE ultramodern N64Recomp LiveRecomp)
++endif()
+ target_link_libraries(librecomp PUBLIC miniz)
+diff --git a/librecomp/include/librecomp/addresses.hpp b/librecomp/include/librecomp/addresses.hpp
+index b1b50cb..18257a3 100644
+--- a/librecomp/include/librecomp/addresses.hpp
++++ b/librecomp/include/librecomp/addresses.hpp
+@@ -6,8 +6,14 @@
+ #include "recomp.h"
+ 
+ namespace recomp {
+-    // 512GB (kseg0 size)
++#if defined(__SWITCH__)
++    // Horizon OS has no demand-paged mmap overcommit; size RDRAM eagerly to 64 MiB
++    // (16 MiB N64/patch space + 48 MiB heap) instead of burning 512 MiB of physical RAM.
++    constexpr size_t mem_size = 64ULL * 1024ULL * 1024ULL;
++#else
++    // 512MB (kseg0 size)
+     constexpr size_t mem_size = 512ULL * 1024ULL * 1024ULL;
++#endif
+     // 4GB (the full address space)
+     constexpr size_t allocation_size = 4096ULL * 1024ULL * 1024ULL;
+     // We need a place in rdram to hold the PI handles, so pick an address in extended rdram
+diff --git a/librecomp/include/librecomp/mods.hpp b/librecomp/include/librecomp/mods.hpp
+index 37556bd..eef816a 100644
+--- a/librecomp/include/librecomp/mods.hpp
++++ b/librecomp/include/librecomp/mods.hpp
+@@ -598,7 +598,9 @@ namespace recomp {
+             GenericFunction get_function_handle(size_t func_index) final;
+         private:
+             uint32_t base_event_index;
++#if !defined(__SWITCH__)
+             std::unique_ptr<N64Recomp::LiveGeneratorOutput> recompiler_output;
++#endif
+             void set_bad();
+             bool is_good = false;
+             std::unique_ptr<int32_t[]> section_addresses;
+diff --git a/librecomp/include/librecomp/rsp.hpp b/librecomp/include/librecomp/rsp.hpp
+index 748558c..60b5ab4 100644
+--- a/librecomp/include/librecomp/rsp.hpp
++++ b/librecomp/include/librecomp/rsp.hpp
+@@ -2,6 +2,7 @@
+ #define __RSP_H__
+ 
+ #include <cstdio>
++#include <cstring>
+ 
+ #include "rsp_vu.hpp"
+ #include "recomp.h"
+@@ -97,7 +98,12 @@ static inline void RSP_MEM_H_STORE(uint32_t offset, uint32_t addr, uint32_t val)
+ static inline void dma_rdram_to_dmem(uint8_t* rdram, uint32_t dmem_addr, uint32_t dram_addr, uint32_t rd_len) {
+     rd_len += 1; // Read length is inclusive
+     dram_addr &= 0xFFFFF8;
+-    assert(dmem_addr + rd_len <= 0x1000);
++    const uint32_t dmem_off = dmem_addr & 0xFFF;
++    assert(dmem_off + rd_len <= 0x1000);
++    if (((dmem_off | rd_len) & 3u) == 0) {
++        std::memcpy(dmem + dmem_off, rdram + dram_addr, rd_len);
++        return;
++    }
+     for (uint32_t i = 0; i < rd_len; i++) {
+         RSP_MEM_B(i, dmem_addr) = MEM_B(0, (int64_t)(int32_t)(dram_addr + i + 0x80000000));
+     }
+@@ -106,7 +112,12 @@ static inline void dma_rdram_to_dmem(uint8_t* rdram, uint32_t dmem_addr, uint32_
+ static inline void dma_dmem_to_rdram(uint8_t* rdram, uint32_t dmem_addr, uint32_t dram_addr, uint32_t wr_len) {
+     wr_len += 1; // Write length is inclusive
+     dram_addr &= 0xFFFFF8;
+-    assert(dmem_addr + wr_len <= 0x1000);
++    const uint32_t dmem_off = dmem_addr & 0xFFF;
++    assert(dmem_off + wr_len <= 0x1000);
++    if (((dmem_off | wr_len) & 3u) == 0) {
++        std::memcpy(rdram + dram_addr, dmem + dmem_off, wr_len);
++        return;
++    }
+     for (uint32_t i = 0; i < wr_len; i++) {
+         MEM_B(0, (int64_t)(int32_t)(dram_addr + i + 0x80000000)) = RSP_MEM_B(i, dmem_addr);
+     }
+diff --git a/librecomp/include/librecomp/rsp_vu_impl.hpp b/librecomp/include/librecomp/rsp_vu_impl.hpp
+index dbf46b2..048f8ac 100644
+--- a/librecomp/include/librecomp/rsp_vu_impl.hpp
++++ b/librecomp/include/librecomp/rsp_vu_impl.hpp
+@@ -231,6 +231,14 @@ auto RSP::LPV(r128& vt, cr32& rs, s8 imm) -> void {
+ template<u8 e>
+ auto RSP::LQV(r128& vt, cr32& rs, s8 imm) -> void {
+     auto address = rs + imm * 16;
++#if defined(SK2_SWITCH_RSP_VECTOR_MEMORY) && ARCHITECTURE_SUPPORTS_SSE4_1
++    if constexpr (e == 0) {
++        if ((address & 15) == 0) {
++            vt.v128 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dmem + (address & 0xfff))), _MM_SHUFFLE(0, 1, 2, 3));
++            return;
++        }
++    }
++#endif
+     auto start = e;
+     auto end = std::min((u32)(16 + e - (address & 15)), (u32)16);
+     for (u32 offset = start; offset < end; offset++) {
+@@ -421,6 +429,14 @@ auto RSP::SPV(cr128& vt, cr32& rs, s8 imm) -> void {
+ template<u8 e>
+ auto RSP::SQV(cr128& vt, cr32& rs, s8 imm) -> void {
+     auto address = rs + imm * 16;
++#if defined(SK2_SWITCH_RSP_VECTOR_MEMORY) && ARCHITECTURE_SUPPORTS_SSE4_1
++    if constexpr (e == 0) {
++        if ((address & 15) == 0) {
++            _mm_storeu_si128(reinterpret_cast<__m128i*>(dmem + (address & 0xfff)), _mm_shuffle_epi32(vt.v128, _MM_SHUFFLE(0, 1, 2, 3)));
++            return;
++        }
++    }
++#endif
+     auto start = e;
+     auto end = start + (16 - (address & 15));
+     for (u32 offset = start; offset < end; offset++) {
+diff --git a/librecomp/src/config.cpp b/librecomp/src/config.cpp
+index 6bc03fd..b54ce83 100644
+--- a/librecomp/src/config.cpp
++++ b/librecomp/src/config.cpp
+@@ -41,6 +41,10 @@ static bool save_json_with_backups(const std::filesystem::path& path, const nloh
+         }
+ 
+         output_file << std::setw(4) << json_data;
++        output_file.close();
++        if (!output_file) {
++            return false;
++        }
+     }
+     return recomp::finalize_output_file_with_backup(path);
+ }
+diff --git a/librecomp/src/files.cpp b/librecomp/src/files.cpp
+index af6f18d..dd46fd0 100644
+--- a/librecomp/src/files.cpp
++++ b/librecomp/src/files.cpp
+@@ -36,6 +36,33 @@ bool recomp::finalize_output_file_with_backup(const std::filesystem::path& filep
+     temp_path += temp_suffix;
+ 
+     std::error_code ec;
++#if defined(__SWITCH__)
++    // Horizon's SD filesystem rejects overwrite-renames; move the previous file
++    // aside explicitly and restore it if installing the replacement fails.
++    const bool had_existing = std::filesystem::exists(filepath, ec);
++    if (ec) {
++        return false;
++    }
++    bool moved_existing = false;
++    if (had_existing) {
++        std::filesystem::remove(backup_path, ec);
++        ec.clear();
++        std::filesystem::rename(filepath, backup_path, ec);
++        if (ec) {
++            return false;
++        }
++        moved_existing = true;
++    }
++    std::filesystem::rename(temp_path, filepath, ec);
++    if (ec) {
++        if (moved_existing) {
++            std::error_code restore_ec;
++            std::filesystem::rename(backup_path, filepath, restore_ec);
++        }
++        return false;
++    }
++    return true;
++#else
+     if (std::filesystem::exists(filepath, ec)) {
+         std::filesystem::copy_file(filepath, backup_path, std::filesystem::copy_options::overwrite_existing, ec);
+         if (ec) {
+@@ -48,4 +75,5 @@ bool recomp::finalize_output_file_with_backup(const std::filesystem::path& filep
+     }
+     std::filesystem::remove(temp_path, ec);
+     return true;
++#endif
+ }
+diff --git a/librecomp/src/mods.cpp b/librecomp/src/mods.cpp
+index 0f7de83..12b901a 100644
+--- a/librecomp/src/mods.cpp
++++ b/librecomp/src/mods.cpp
+@@ -9,7 +9,18 @@
+ #include "librecomp/game.hpp"
+ #include "librecomp/patcher.hpp"
+ #include "recompiler/context.h"
++#if !defined(__SWITCH__)
+ #include "recompiler/live_recompiler.h"
++#else
++namespace N64Recomp {
++class ShimFunction {
++public:
++    template <typename... Args>
++    explicit ShimFunction(Args&&...) {}
++    recomp_func_t* get_func() const { return nullptr; }
++};
++}
++#endif
+ 
+ static bool read_json(std::ifstream input_file, nlohmann::json &json_out) {
+     if (!input_file.good()) {
+@@ -165,6 +176,37 @@ void protect(void* target_func, uint64_t old_flags) {
+         &dummy_old_flags);
+     (void)result;
+ }
++#elif defined(__SWITCH__)
++class recomp::mods::DynamicLibrary {
++public:
++    static constexpr std::string_view PlatformExtension = ".nso";
++    DynamicLibrary() = default;
++    explicit DynamicLibrary(const std::filesystem::path&) {}
++    ~DynamicLibrary() = default;
++    DynamicLibrary(const DynamicLibrary&) = delete;
++    DynamicLibrary& operator=(const DynamicLibrary&) = delete;
++    DynamicLibrary(DynamicLibrary&&) = delete;
++    DynamicLibrary& operator=(DynamicLibrary&&) = delete;
++
++    void unload() {}
++    bool good() const { return false; }
++
++    template <typename T>
++    bool get_dll_symbol(T& out, const char*) const {
++        out = nullptr;
++        return false;
++    }
++
++    uint32_t get_api_version() const { return (uint32_t)-1; }
++};
++
++void unprotect(void*, uint64_t* old_flags) {
++    if (old_flags != nullptr) {
++        *old_flags = 0;
++    }
++}
++
++void protect(void*, uint64_t) {}
+ #else
+ #  include <unistd.h>
+ #  include <dlfcn.h>
+@@ -480,6 +522,15 @@ recomp::mods::LiveRecompilerCodeHandle::LiveRecompilerCodeHandle(
+     const N64Recomp::Context& context, const ModCodeHandleInputs& inputs,
+     std::unordered_map<size_t, size_t>&& entry_func_hooks, std::unordered_map<size_t, size_t>&& return_func_hooks, std::vector<size_t>&& original_section_indices, bool regenerated)
+ {
++#if defined(__SWITCH__)
++    (void)context;
++    (void)entry_func_hooks;
++    (void)return_func_hooks;
++    (void)original_section_indices;
++    (void)regenerated;
++    base_event_index = inputs.base_event_index;
++    is_good = false;
++#else
+     if (!regenerated) {
+        section_addresses = std::make_unique<int32_t[]>(context.sections.size());
+     }
+@@ -521,17 +572,28 @@ recomp::mods::LiveRecompilerCodeHandle::LiveRecompilerCodeHandle(
+     // Generate the code.
+     recompiler_output = std::make_unique<N64Recomp::LiveGeneratorOutput>(generator.finish());
+     is_good = !errored && recompiler_output->good;
++#endif
+ }
+ 
+ void recomp::mods::LiveRecompilerCodeHandle::set_imported_function(size_t import_index, GenericFunction func) {
++#if defined(__SWITCH__)
++    (void)import_index;
++    (void)func;
++#else
+     std::visit(overloaded {
+         [this, import_index](recomp_func_t* native_func) {
+             recompiler_output->populate_import_symbol_jumps(import_index, native_func);
+         }
+     }, func);
++#endif
+ }
+ 
+ recomp::mods::CodeModLoadError recomp::mods::LiveRecompilerCodeHandle::populate_reference_symbols(const N64Recomp::Context& context, std::string& error_param) {
++#if defined(__SWITCH__)
++    (void)context;
++    (void)error_param;
++    return CodeModLoadError::FailedToLoadNativeCode;
++#else
+     size_t num_reference_jumps = recompiler_output->num_reference_symbol_jumps();
+     for (size_t jump_index = 0; jump_index < num_reference_jumps; jump_index++) {
+         N64Recomp::ReferenceJumpDetails jump_details = recompiler_output->get_reference_symbol_jump_details(jump_index);
+@@ -549,10 +611,16 @@ recomp::mods::CodeModLoadError recomp::mods::LiveRecompilerCodeHandle::populate_
+         recompiler_output->set_reference_symbol_jump(jump_index, cur_func);
+     }
+     return CodeModLoadError::Good;
++#endif
+ }
+ 
+ recomp::mods::GenericFunction recomp::mods::LiveRecompilerCodeHandle::get_function_handle(size_t func_index) {
++#if defined(__SWITCH__)
++    (void)func_index;
++    return GenericFunction{ nullptr };
++#else
+     return GenericFunction{ recompiler_output->functions[func_index] };
++#endif
+ }
+ 
+ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replacement_func) {
+diff --git a/librecomp/src/pi.cpp b/librecomp/src/pi.cpp
+index 43509ba..5b4ef4c 100644
+--- a/librecomp/src/pi.cpp
++++ b/librecomp/src/pi.cpp
+@@ -62,15 +62,22 @@ extern "C" void osCreatePiManager_recomp(uint8_t* rdram, recomp_context* ctx) {
+ }
+ 
+ void recomp::do_rom_read(uint8_t* rdram, gpr ram_address, uint32_t physical_addr, size_t num_bytes) {
+-    // TODO use word copies when possible
+-
+     // TODO handle misaligned DMA
+     assert((physical_addr & 0x1) == 0 && "Only PI DMA from aligned ROM addresses is currently supported");
+     assert((ram_address & 0x7) == 0 && "Only PI DMA to aligned RDRAM addresses is currently supported");
+-    uint8_t* rom_addr = rom.data() + physical_addr - recomp::rom_base;
+-    for (size_t i = 0; i < num_bytes; i++) {
+-        MEM_B(i, ram_address) = *rom_addr;
+-        rom_addr++;
++    const uint8_t* rom_addr = rom.data() + physical_addr - recomp::rom_base;
++    size_t i = 0;
++#if defined(__GNUC__) || defined(__clang__)
++    uint8_t* dst = rdram + static_cast<uint32_t>(ram_address - 0x80000000ULL);
++    for (; i + 4 <= num_bytes; i += 4) {
++        uint32_t word;
++        std::memcpy(&word, rom_addr + i, sizeof(word));
++        word = __builtin_bswap32(word);
++        std::memcpy(dst + i, &word, sizeof(word));
++    }
++#endif
++    for (; i < num_bytes; i++) {
++        MEM_B(i, ram_address) = rom_addr[i];
+     }
+ }
+ 
+diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
+index 850689d..a730c48 100644
+--- a/librecomp/src/recomp.cpp
++++ b/librecomp/src/recomp.cpp
+@@ -23,12 +23,14 @@
+ #include "ultramodern/error_handling.hpp"
+ #include "librecomp/addresses.hpp"
+ #include "librecomp/mods.hpp"
++#if !defined(__SWITCH__)
+ #include "recompiler/live_recompiler.h"
++#endif
+ 
+ #ifdef _WIN32
+ #    define WIN32_LEAN_AND_MEAN
+ #    include <Windows.h>
+-#else
++#elif !defined(__SWITCH__)
+ #    include <sys/mman.h>
+ #endif
+ 
+@@ -90,7 +92,9 @@ bool recomp::register_game(const recomp::GameEntry& entry) {
+ }
+ 
+ void recomp::mods::initialize_mods() {
++#if !defined(__SWITCH__)
+     N64Recomp::live_recompiler_init();
++#endif
+     std::filesystem::create_directories(config_path / mods_directory);
+     std::filesystem::create_directories(config_path / mod_config_directory);
+     mod_context->set_mods_config_path(config_path / "mods.json");
+@@ -946,6 +950,9 @@ void recomp::start(const recomp::Configuration& cfg) {
+             VirtualFree(rdram, 0, MEM_RELEASE);
+         }
+     }
++#elif defined(__SWITCH__)
++    rdram = reinterpret_cast<uint8_t*>(std::calloc(1, mem_size));
++    alloc_failed = (rdram == nullptr);
+ #else
+     rdram = (uint8_t*)mmap(NULL, allocation_size, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+     alloc_failed = rdram == reinterpret_cast<uint8_t*>(MAP_FAILED);
+@@ -983,7 +990,11 @@ void recomp::start(const recomp::Configuration& cfg) {
+     parse_cli(cfg.argc, cfg.argv);
+ 
+     while (!exited) {
++#if defined(__SWITCH__)
++        ultramodern::sleep_milliseconds(4);
++#else
+         ultramodern::sleep_milliseconds(1);
++#endif
+         if (gfx_callbacks.update_gfx != nullptr) {
+             gfx_callbacks.update_gfx(gfx_data);
+         }
+@@ -993,6 +1004,7 @@ void recomp::start(const recomp::Configuration& cfg) {
+ 
+     game_thread.join();
+     ultramodern::join_event_threads();
++    ultramodern::join_timer_thread();
+     ultramodern::join_thread_cleaner_thread();
+     ultramodern::join_saving_thread();
+     
+@@ -1001,6 +1013,9 @@ void recomp::start(const recomp::Configuration& cfg) {
+ #ifdef _WIN32
+     // VirtualFree returns zero on failure.
+     free_failed = (VirtualFree(rdram, 0, MEM_RELEASE) == 0);
++#elif defined(__SWITCH__)
++    std::free(rdram);
++    free_failed = false;
+ #else
+     // munmap returns -1 on failure.
+     free_failed = (munmap(rdram, allocation_size) == -1);
+diff --git a/thirdparty/concurrentqueue/lightweightsemaphore.h b/thirdparty/concurrentqueue/lightweightsemaphore.h
+index 41ba094..30af8fd 100644
+--- a/thirdparty/concurrentqueue/lightweightsemaphore.h
++++ b/thirdparty/concurrentqueue/lightweightsemaphore.h
+@@ -24,7 +24,7 @@ extern "C" {
+ }
+ #elif defined(__MACH__)
+ #include <mach/mach.h>
+-#elif defined(__unix__)
++#elif defined(__unix__) || defined(__SWITCH__)
+ #include <semaphore.h>
+ 
+ #if defined(__GLIBC_PREREQ) && defined(_GNU_SOURCE)
+@@ -165,7 +165,7 @@ public:
+ 		}
+ 	}
+ };
+-#elif defined(__unix__)
++#elif defined(__unix__) || defined(__SWITCH__)
+ //---------------------------------------------------------
+ // Semaphore (POSIX, Linux)
+ //---------------------------------------------------------
+diff --git a/ultramodern/include/ultramodern/renderer_context.hpp b/ultramodern/include/ultramodern/renderer_context.hpp
+index d60c4ec..2ae644f 100644
+--- a/ultramodern/include/ultramodern/renderer_context.hpp
++++ b/ultramodern/include/ultramodern/renderer_context.hpp
+@@ -54,7 +54,7 @@ namespace ultramodern {
+             auto operator<=>(const WindowHandle&) const = default;
+         };
+ // TODO add a native window handle option here (Display/Window for x11 and ANativeWindow for Android) as a compile-time option.
+-#elif defined(__linux__) || defined(__ANDROID__)
++#elif defined(__linux__) || defined(__ANDROID__) || defined(__SWITCH__)
+         using WindowHandle = SDL_Window*;
+ #elif defined(__APPLE__)
+         struct WindowHandle {
+diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
+index 46aea61..292f449 100644
+--- a/ultramodern/include/ultramodern/ultramodern.hpp
++++ b/ultramodern/include/ultramodern/ultramodern.hpp
+@@ -146,6 +146,7 @@ struct gfx_callbacks_t {
+ bool is_game_started();
+ void quit();
+ void join_event_threads();
++void join_timer_thread();
+ void join_thread_cleaner_thread();
+ void join_saving_thread();
+ 
+diff --git a/ultramodern/src/error_handling.cpp b/ultramodern/src/error_handling.cpp
+index 8ca779e..f415d72 100644
+--- a/ultramodern/src/error_handling.cpp
++++ b/ultramodern/src/error_handling.cpp
+@@ -21,7 +21,7 @@ void ultramodern::error_handling::message_box(const char* msg) {
+ void ultramodern::error_handling::quick_exit(const char* filename, int line, const char *func, int exit_status) {
+     fprintf(stderr, "Exiting with exit status '%i'. Function %s, at file %s:%i\n", exit_status, func, filename, line);
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) || defined(__SWITCH__)
+     std::_Exit(exit_status);
+ #else
+     std::quick_exit(exit_status);
+diff --git a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
+index 6e3ed18..ee4f8da 100644
+--- a/ultramodern/src/threads.cpp
++++ b/ultramodern/src/threads.cpp
+@@ -148,6 +148,28 @@ void ultramodern::set_native_thread_name(const std::string& name) {
+ }
+ 
+ void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
++#elif defined(__SWITCH__)
++extern "C" {
++#include <switch/kernel/svc.h>
++}
++
++void ultramodern::set_native_thread_name(const std::string& name) {
++    (void)name;
++}
++
++void ultramodern::set_native_thread_priority(ThreadPriority pri) {
++    // Horizon uses lower numeric values for higher priority (default pthread is 0x2C).
++    s32 native_pri = 0x2C;
++    switch (pri) {
++        case ThreadPriority::Low:      native_pri = 0x30; break;
++        case ThreadPriority::Normal:   native_pri = 0x2C; break;
++        case ThreadPriority::High:     native_pri = 0x28; break;
++        case ThreadPriority::VeryHigh: native_pri = 0x24; break;
++        case ThreadPriority::Critical: native_pri = 0x20; break;
++        default:                       return;
++    }
++    svcSetThreadPriority(CUR_THREAD_HANDLE, native_pri);
++}
+ #endif
+ 
+ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
+diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
+index ee26c45..461e2ac 100644
+--- a/ultramodern/src/timer.cpp
++++ b/ultramodern/src/timer.cpp
+@@ -37,7 +37,9 @@ struct RemoveTimerAction {
+     PTR(OSTimer) timer;
+ };
+ 
+-using Action = std::variant<AddTimerAction, RemoveTimerAction>;
++struct StopTimerThreadAction {};
++
++using Action = std::variant<AddTimerAction, RemoveTimerAction, StopTimerThreadAction>;
+ 
+ struct {
+     std::thread thread;
+@@ -87,28 +89,34 @@ void timer_thread(RDRAM_ARG1) {
+     // Ordered set of timers that are currently active
+     std::set<PTR(OSTimer), decltype(timer_sort)> active_timers{timer_sort};
+     
+-    // Lambda to process a timer action to handle adding and removing timers
++    bool running = true;
++
++    // Lambda to process a timer action to handle adding, removing, and stopping timers
+     auto process_timer_action = [&](const Action& action) {
+-        // Determine the action type and act on it
+         if (const auto* add_action = std::get_if<AddTimerAction>(&action)) {
+             active_timers.insert(add_action->timer);
+         } else if (const auto* remove_action = std::get_if<RemoveTimerAction>(&action)) {
+             active_timers.erase(remove_action->timer);
++        } else if (std::holds_alternative<StopTimerThreadAction>(action)) {
++            running = false;
+         }
+     };
+ 
+-    while (true) {
++    while (running) {
+         // Empty the action queue
+         Action cur_action;
+-        while (timer_context.action_queue.try_dequeue(cur_action)) {
++        while (running && timer_context.action_queue.try_dequeue(cur_action)) {
+             process_timer_action(cur_action);
+         }
+ 
+         // If there's no timer to act on, wait for one to come in from the action queue
+-        while (active_timers.empty()) {
++        while (running && active_timers.empty()) {
+             timer_context.action_queue.wait_dequeue(cur_action);
+             process_timer_action(cur_action);
+         }
++        if (!running) {
++            break;
++        }
+ 
+         // Get the timer that's closest to running out
+         PTR(OSTimer) cur_timer_ = *active_timers.begin();
+@@ -142,7 +150,16 @@ void timer_thread(RDRAM_ARG1) {
+ 
+ void ultramodern::init_timers(RDRAM_ARG1) {
+     timer_context.thread = std::thread{ timer_thread, PASS_RDRAM1 };
++#if !defined(__SWITCH__)
+     timer_context.thread.detach();
++#endif
++}
++
++void ultramodern::join_timer_thread() {
++    if (timer_context.thread.joinable()) {
++        timer_context.action_queue.enqueue(StopTimerThreadAction{});
++        timer_context.thread.join();
++    }
+ }
+ 
+ uint32_t ultramodern::get_speed_multiplier() {
+diff --git a/N64Recomp/include/recomp.h b/N64Recomp/include/recomp.h
+index 0d574a9..6f12345 100644
+--- a/N64Recomp/include/recomp.h
++++ b/N64Recomp/include/recomp.h
+@@ -27,7 +27,11 @@
+     // Use GCC's attribute for disabling inter-procedural optimizations. Also enable the rounding-math compiler flag to disable
+     // constant folding so that arithmetic respects the floating point environment. This is needed because gcc doesn't implement
+     // any FENV_ACCESS pragma.
++#if defined(__SWITCH__) && !defined(SK2_PATCHES_LIB)
++    #define RECOMP_FUNC __attribute__((weak, noipa, optimize("rounding-math")))
++#else
+     #define RECOMP_FUNC __attribute__((noipa, optimize("rounding-math")))
++#endif
+ 
+     // There's no FENV_ACCESS pragma in gcc, so this can be empty.
+     #define SET_FENV_ACCESS()

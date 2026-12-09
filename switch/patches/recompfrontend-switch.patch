@@ -1,0 +1,643 @@
+diff --git a/recompinput/CMakeLists.txt b/recompinput/CMakeLists.txt
+index 899372b..4fdff7c 100644
+--- a/recompinput/CMakeLists.txt
++++ b/recompinput/CMakeLists.txt
+@@ -42,7 +42,7 @@ target_include_directories(recompinput PRIVATE
+ 
+ if (WIN32)
+     target_include_directories(recompinput PRIVATE ${sdl2_SOURCE_DIR}/include)
+-elseif (APPLE OR CMAKE_SYSTEM_NAME MATCHES "Linux")
++elseif (APPLE OR CMAKE_SYSTEM_NAME MATCHES "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+     target_include_directories(recompinput PRIVATE ${SDL2_INCLUDE_DIRS})
+ endif()
+ 
+diff --git a/recompinput/src/input_events.cpp b/recompinput/src/input_events.cpp
+index 8aeefa1..043ce3a 100644
+--- a/recompinput/src/input_events.cpp
++++ b/recompinput/src/input_events.cpp
+@@ -11,6 +11,20 @@ static struct {
+ 
+ namespace recompinput {
+ 
++#if defined(__SWITCH__)
++// devkitPro SDL2 reports Nintendo physical face-button labels while RecompFrontend
++// expects SDL positional (Xbox) labels.
++static Uint8 switch_face_button_from_sdl_position(Uint8 button) {
++    switch (button) {
++    case SDL_CONTROLLER_BUTTON_A: return SDL_CONTROLLER_BUTTON_B;
++    case SDL_CONTROLLER_BUTTON_B: return SDL_CONTROLLER_BUTTON_A;
++    case SDL_CONTROLLER_BUTTON_X: return SDL_CONTROLLER_BUTTON_Y;
++    case SDL_CONTROLLER_BUTTON_Y: return SDL_CONTROLLER_BUTTON_X;
++    default: return button;
++    }
++}
++#endif
++
+ void queue_if_enabled(SDL_Event* event) {
+     if (!recompinput::all_input_disabled() && !binding::should_skip_events()) {
+         recompui::queue_event(*event);
+@@ -39,6 +53,11 @@ void purge_deferred_controller_profiles() {
+ }
+ 
+ bool sdl_event_filter(void* userdata, SDL_Event* event) {
++#if defined(__SWITCH__)
++    if (event->type == SDL_CONTROLLERBUTTONDOWN || event->type == SDL_CONTROLLERBUTTONUP) {
++        event->cbutton.button = switch_face_button_from_sdl_position(event->cbutton.button);
++    }
++#endif
+     switch (event->type) {
+     case SDL_EventType::SDL_WINDOWEVENT:
+         // RmlUi is sized from the renderer's swapchain framebuffer in backing
+diff --git a/recompinput/src/input_state.cpp b/recompinput/src/input_state.cpp
+index 041c67b..b839f0e 100644
+--- a/recompinput/src/input_state.cpp
++++ b/recompinput/src/input_state.cpp
+@@ -11,6 +11,18 @@
+ 
+ using namespace recompinput;
+ 
++#if defined(__SWITCH__)
++static SDL_GameControllerButton switch_face_button_to_sdl_position(SDL_GameControllerButton button) {
++    switch (button) {
++    case SDL_CONTROLLER_BUTTON_A: return SDL_CONTROLLER_BUTTON_B;
++    case SDL_CONTROLLER_BUTTON_B: return SDL_CONTROLLER_BUTTON_A;
++    case SDL_CONTROLLER_BUTTON_X: return SDL_CONTROLLER_BUTTON_Y;
++    case SDL_CONTROLLER_BUTTON_Y: return SDL_CONTROLLER_BUTTON_X;
++    default: return button;
++    }
++}
++#endif
++
+ template <typename T>
+ using InputArray = std::array<T, max_num_players_supported>;
+ 
+@@ -137,6 +149,9 @@ void recompinput::update_rumble() {
+ bool controller_button_state(int controller_num, int32_t input_id) {
+     if (input_id >= 0 && input_id < SDL_GameControllerButton::SDL_CONTROLLER_BUTTON_MAX) {
+         SDL_GameControllerButton button = (SDL_GameControllerButton)input_id;
++#if defined(__SWITCH__)
++        button = switch_face_button_to_sdl_position(button);
++#endif
+         bool ret = false;
+         {
+             std::lock_guard lock{ InputState.controllers_mutex };
+diff --git a/recompui/CMakeLists.txt b/recompui/CMakeLists.txt
+index b9c5458..ae7d0af 100644
+--- a/recompui/CMakeLists.txt
++++ b/recompui/CMakeLists.txt
+@@ -103,7 +103,7 @@ target_include_directories(recompui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include
+ 
+ if (WIN32)
+     target_include_directories(recompui PRIVATE ${sdl2_SOURCE_DIR}/include)
+-elseif (APPLE OR CMAKE_SYSTEM_NAME MATCHES "Linux")
++elseif (APPLE OR CMAKE_SYSTEM_NAME MATCHES "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+     target_include_directories(recompui PRIVATE ${SDL2_INCLUDE_DIRS})
+ endif()
+ 
+diff --git a/recompui/include/recompui/recompui.h b/recompui/include/recompui/recompui.h
+index 87caf66..118f5b9 100644
+--- a/recompui/include/recompui/recompui.h
++++ b/recompui/include/recompui/recompui.h
+@@ -94,6 +94,7 @@ namespace recompui {
+ 
+     void apply_color_hack();
+     void get_window_size(int& width, int& height);
++    void set_fps_counter_enabled(bool enabled);
+     void open_quit_game_prompt();
+     bool get_cursor_visible();
+     void set_cursor_visible(bool visible);
+diff --git a/recompui/src/base/ui_state.cpp b/recompui/src/base/ui_state.cpp
+index 443da95..005acf9 100644
+--- a/recompui/src/base/ui_state.cpp
++++ b/recompui/src/base/ui_state.cpp
+@@ -4,7 +4,10 @@
+ #else
+ #include <SDL2/SDL_video.h>
+ #endif
++#include <atomic>
+ #include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ 
+ #include "rt64_render_hooks.h"
+ 
+@@ -226,6 +229,10 @@ public:
+     recompui::RmlRenderInterface_RT64 render_interface;
+     Rml::Context* context;
+     recompui::UiEventListenerInstancer event_listener_instancer;
++#if defined(__SWITCH__)
++    Rml::Context* fps_context = nullptr;
++    Rml::Element* fps_text = nullptr;
++#endif
+ 
+     UIState(const UIState& rhs) = delete;
+     UIState& operator=(const UIState& rhs) = delete;
+@@ -236,7 +243,9 @@ public:
+         this->window = window;
+ 
+         system_interface = std::make_unique<SystemInterface_SDL>();
++#if !defined(__SWITCH__)
+         system_interface->SetWindow(window);
++#endif
+         render_interface.init(interface, device);
+ 
+         Rml::SetSystemInterface(system_interface.get());
+@@ -251,7 +260,12 @@ public:
+         recompui::apply_color_hack();
+ 
+         int width, height;
++#if defined(__SWITCH__)
++        width = 1280;
++        height = 720;
++#else
+         SDL_GetWindowSizeInPixels(window, &width, &height);
++#endif
+         
+         context = Rml::CreateContext("main", Rml::Vector2i(width, height));
+ 
+@@ -288,7 +302,12 @@ public:
+     Rml::Vector2i scale_mouse_position(int x, int y) {
+         int window_width = 0;
+         int window_height = 0;
++#if defined(__SWITCH__)
++        window_width = 1280;
++        window_height = 720;
++#else
+         SDL_GetWindowSize(window, &window_width, &window_height);
++#endif
+ 
+         Rml::Vector2i context_dimensions = context->GetDimensions();
+         if (window_width <= 0 || window_height <= 0) {
+@@ -310,9 +329,36 @@ public:
+     }
+ 
+     void unload() {
++#if defined(__SWITCH__)
++        fps_context = nullptr;
++        fps_text = nullptr;
++#endif
+         render_interface.reset();
+     }
+ 
++#if defined(__SWITCH__)
++    void ensure_fps_overlay(int width, int height) {
++        if (fps_context != nullptr) {
++            return;
++        }
++        fps_context = Rml::CreateContext("switch_fps", Rml::Vector2i(width, height));
++        if (fps_context == nullptr) {
++            return;
++        }
++        static const char* kFpsDocument =
++            "<rml><head><style>"
++            "body { width: 100%; height: 100%; margin: 0; padding: 0; font-family: LatoLatin; }"
++            "#fps { position: fixed; top: 14px; left: 16px; padding: 4px 10px; "
++            "background-color: rgba(0, 0, 0, 170); color: rgba(245, 245, 245, 255); "
++            "font-size: 20px; font-weight: bold; }"
++            "</style></head><body><div id=\"fps\">-- FPS</div></body></rml>";
++        if (auto* doc = fps_context->LoadDocumentFromMemory(kFpsDocument)) {
++            doc->Show();
++            fps_text = doc->GetElementById("fps");
++        }
++    }
++#endif
++
+     void update_primary_input(bool mouse_moved, bool non_mouse_interacted) {
+         mouse_is_active_changed = false;
+         if (non_mouse_interacted) {
+@@ -530,8 +576,19 @@ std::recursive_mutex ui_state_mutex{};
+ // TODO make this not be global
+ extern SDL_Window* window;
+ 
++static std::atomic<bool> g_fps_counter_enabled{false};
++
++void recompui::set_fps_counter_enabled(bool enabled) {
++    g_fps_counter_enabled.store(enabled, std::memory_order_relaxed);
++}
++
+ void recompui::get_window_size(int& width, int& height) {
++#if defined(__SWITCH__)
++    width = 1280;
++    height = 720;
++#else
+     SDL_GetWindowSizeInPixels(window, &width, &height);
++#endif
+ }
+ 
+ inline const std::string read_file_to_string(std::filesystem::path path) {
+@@ -917,7 +974,21 @@ void draw_hook(plume::RenderCommandList* command_list, plume::RenderFramebuffer*
+     ui_state->update_primary_input(mouse_moved, non_mouse_interacted);
+     ui_state->update_focus(mouse_moved, non_mouse_interacted);
+ 
+-    if (recompui::is_any_context_shown()) {
++    const bool any_menu_shown = recompui::is_any_context_shown();
++#if defined(__SWITCH__)
++    static bool env_checked = false;
++    if (!env_checked) {
++        env_checked = true;
++        const char* env_fps = std::getenv("SK2_SWITCH_FPS");
++        if (env_fps != nullptr && env_fps[0] == '1') {
++            g_fps_counter_enabled.store(true, std::memory_order_relaxed);
++        }
++    }
++    const bool show_fps = !any_menu_shown && g_fps_counter_enabled.load(std::memory_order_relaxed);
++    if (any_menu_shown || show_fps) {
++#else
++    if (any_menu_shown) {
++#endif
+         int width = swap_chain_framebuffer->getWidth();
+         int height = swap_chain_framebuffer->getHeight();
+ 
+@@ -933,16 +1004,44 @@ void draw_hook(plume::RenderCommandList* command_list, plume::RenderFramebuffer*
+         prev_width = width;
+         prev_height = height;
+ 
+-        if (recompui::is_context_shown(recompui::get_launcher_context_id())) {
+-            recompui::update_launcher_menu();
++        if (any_menu_shown) {
++            if (recompui::is_context_shown(recompui::get_launcher_context_id())) {
++                recompui::update_launcher_menu();
++            }
++            ui_state->update_contexts();
+         }
+ 
+-        ui_state->update_contexts();
+-
+         ui_state->render_interface.start(command_list, width, height);
+ 
+-        ui_state->context->Update();
+-        ui_state->context->Render();
++        if (any_menu_shown) {
++            ui_state->context->Update();
++            ui_state->context->Render();
++        }
++#if defined(__SWITCH__)
++        if (show_fps) {
++            ui_state->ensure_fps_overlay(width, height);
++            if (ui_state->fps_context != nullptr) {
++                static auto window_start = std::chrono::steady_clock::now();
++                static uint32_t frame_count = 0;
++                frame_count++;
++                const auto now = std::chrono::steady_clock::now();
++                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - window_start).count();
++                if (elapsed_ms >= 500) {
++                    if (ui_state->fps_text != nullptr) {
++                        const double fps = (double(frame_count) * 1000.0) / double(elapsed_ms);
++                        char label[32]{};
++                        std::snprintf(label, sizeof(label), "%.1f FPS", fps);
++                        ui_state->fps_text->SetInnerRML(label);
++                    }
++                    window_start = now;
++                    frame_count = 0;
++                }
++                ui_state->fps_context->SetDimensions({ width, height });
++                ui_state->fps_context->Update();
++                ui_state->fps_context->Render();
++            }
++        }
++#endif
+         ui_state->render_interface.end(command_list, swap_chain_framebuffer);
+     }
+ }
+diff --git a/recompui/src/composites/ui_mod_installer.cpp b/recompui/src/composites/ui_mod_installer.cpp
+index 1f98b3c..2b0b478 100644
+--- a/recompui/src/composites/ui_mod_installer.cpp
++++ b/recompui/src/composites/ui_mod_installer.cpp
+@@ -15,6 +15,9 @@ namespace recompui {
+         return file_path.extension() == ".so" || file_path.filename().string().find(".so.") != std::string::npos;
+ #elif defined(__APPLE__)
+         return file_path.extension() == ".dylib";
++#elif defined(__SWITCH__)
++        (void)file_path;
++        return false;
+ #else
+         static_assert(false, "Unimplemented for this platform.");
+ #endif
+diff --git a/recompui/src/composites/ui_mod_menu.cpp b/recompui/src/composites/ui_mod_menu.cpp
+index 631cfb7..a48b746 100644
+--- a/recompui/src/composites/ui_mod_menu.cpp
++++ b/recompui/src/composites/ui_mod_menu.cpp
+@@ -299,6 +299,8 @@ void ModMenu::open_mods_folder() {
+ #elif defined(__APPLE__)
+     std::string command = "open \"" + mods_directory.string() + "\"";
+     std::system(command.c_str());
++#elif defined(__SWITCH__)
++    (void)mods_directory;
+ #else
+     static_assert(false, "Not implemented for this platform.");
+ #endif
+diff --git a/recompui/src/composites/ui_player_card.cpp b/recompui/src/composites/ui_player_card.cpp
+index d1f5459..adc22fa 100644
+--- a/recompui/src/composites/ui_player_card.cpp
++++ b/recompui/src/composites/ui_player_card.cpp
+@@ -127,7 +127,9 @@ PlayerCard::PlayerCard(ResourceId rid, Element* parent, int player_index, bool i
+             add_profile_option(profile_index);
+         }
+ 
+-        profile_select = context.create_element<Select>(this, options, std::to_string(cur_profile));
++        const int selected_profile =
++            assigned_device != recompinput::InputDevice::COUNT ? cur_profile : current_or_default_profile_index;
++        profile_select = context.create_element<Select>(this, options, std::to_string(selected_profile));
+ 
+         profile_select->add_change_callback([this](SelectOption& option, int option_index) {
+             this->on_select_player_profile(std::stoi(option.value));
+diff --git a/recompui/src/config/ui_config_page_controls.cpp b/recompui/src/config/ui_config_page_controls.cpp
+index 9847bca..dad0f1b 100644
+--- a/recompui/src/config/ui_config_page_controls.cpp
++++ b/recompui/src/config/ui_config_page_controls.cpp
+@@ -186,6 +186,11 @@ ConfigPageControls::ConfigPageControls(ResourceId rid, Element *parent) : Config
+     player_assignment_was_active = recompinput::playerassignment::is_active();
+ 
+     this->max_num_players = recompinput::players::get_configured_max_number_of_players();
++#if defined(__SWITCH__)
++    if (recompinput::players::is_single_player_mode()) {
++        this->max_num_players = 1;
++    }
++#endif
+     multiplayer_enabled = max_num_players > 1;
+     multiplayer_view_mappings = !multiplayer_enabled;
+ 
+diff --git a/recompui/src/config/ui_config_tab_graphics.cpp b/recompui/src/config/ui_config_tab_graphics.cpp
+index 7332f2f..1a8db09 100644
+--- a/recompui/src/config/ui_config_tab_graphics.cpp
++++ b/recompui/src/config/ui_config_tab_graphics.cpp
+@@ -1,4 +1,5 @@
+ #include "librecomp/config.hpp"
++#include "recompui/recompui.h"
+ #include "recompui/config.h"
+ #include "recompui/renderer.h"
+ #include "util/steam_deck.h"
+@@ -237,7 +238,11 @@ namespace recompui {
+                 "Resolution",
+                 "Sets the output resolution of the game. <recomp-color primary>Original</recomp-color> matches the game's original 240p resolution. <recomp-color primary>Original 2x</recomp-color> will render at 480p. <recomp-color primary>Auto</recomp-color> will scale based on the game window's resolution.",
+                 resolution_options,
++#if defined(__SWITCH__)
++                ultramodern::renderer::Resolution::Original
++#else
+                 ultramodern::renderer::Resolution::Auto
++#endif
+             );
+             {
+                 config.add_option_change_callback(
+@@ -330,9 +335,30 @@ namespace recompui {
+                 "<br />"
+                 "<recomp-color primary>Note: This option won't be available if your GPU does not support programmable MSAA sample positions, as it is currently required to avoid rendering glitches.</recomp-color>",
+                 antialiasing_options,
++#if defined(__SWITCH__)
++                ultramodern::renderer::Antialiasing::None
++#else
+                 ultramodern::renderer::Antialiasing::MSAA2X
++#endif
+             );
+ 
++#if defined(__SWITCH__)
++            config.add_bool_option(
++                "show_fps",
++                "Show FPS",
++                "Displays a lightweight presentation frame-rate counter during gameplay. Off by default so the UI pass is skipped completely during gameplay.",
++                false
++            );
++            config.add_option_change_callback(
++                "show_fps",
++                [](recomp::config::ConfigValueVariant cur_value, recomp::config::ConfigValueVariant, recomp::config::OptionChangeContext) {
++                    if (const auto *enabled = std::get_if<bool>(&cur_value)) {
++                        recompui::set_fps_counter_enabled(*enabled);
++                    }
++                }
++            );
++#endif
++
+             config.add_enum_option(
+                 graphics::options::hr_option,
+                 "HUD Placement",
+diff --git a/recompui/src/core/ui_context.cpp b/recompui/src/core/ui_context.cpp
+index e99229a..31b2970 100644
+--- a/recompui/src/core/ui_context.cpp
++++ b/recompui/src/core/ui_context.cpp
+@@ -236,8 +236,15 @@ void recompui::init_styling(const std::filesystem::path& rcss_file) {
+     std::string style{};
+     {
+         std::ifstream style_stream{rcss_file};
++        if (!style_stream) {
++            return;
++        }
+         style_stream.seekg(0, std::ios::end);
+-        style.resize(style_stream.tellg());
++        const std::streampos style_size = style_stream.tellg();
++        if (style_size <= 0) {
++            return;
++        }
++        style.resize(static_cast<size_t>(style_size));
+         style_stream.seekg(0, std::ios::beg);
+ 
+         style_stream.read(style.data(), style.size());
+@@ -246,7 +253,10 @@ void recompui::init_styling(const std::filesystem::path& rcss_file) {
+     rml_stream->SetSourceURL(rcss_file.filename().string());
+ 
+     // Merge user rcss with base rcss.
+-    context_state.style_sheet->MergeStyleSheetContainer(*Rml::Factory::InstanceStyleSheetStream(rml_stream.get()));
++    auto user_style_sheet = Rml::Factory::InstanceStyleSheetStream(rml_stream.get());
++    if (user_style_sheet != nullptr) {
++        context_state.style_sheet->MergeStyleSheetContainer(*user_style_sheet);
++    }
+ 
+     Rml::RegisterPlugin(&init_base_rcss_plugin_instance);
+ }
+diff --git a/recompui/src/elements/ui_modal.cpp b/recompui/src/elements/ui_modal.cpp
+index 29eff44..e6c6a55 100644
+--- a/recompui/src/elements/ui_modal.cpp
++++ b/recompui/src/elements/ui_modal.cpp
+@@ -6,6 +6,8 @@
+ #include "recompinput/recompinput.h"
+ #include "recompinput/profiles.h"
+ 
++#include <algorithm>
++
+ namespace recompui {
+ 
+ class ModalOverlay : public Element {
+@@ -257,6 +259,10 @@ void Modal::render_menu_actions() {
+     if (last_input_device == recompinput::InputDevice::COUNT) {
+         return;
+     }
++
++#if defined(__SWITCH__)
++    std::vector<recompinput::InputField> displayed_inputs;
++#endif
+     
+     for (auto &action : menu_action_order) {
+         auto it = menu_action_callbacks.find(action);
+@@ -284,6 +290,11 @@ void Modal::render_menu_actions() {
+                 ) {
+                     continue;
+                 }
++#if defined(__SWITCH__)
++                if (std::find(displayed_inputs.begin(), displayed_inputs.end(), binding) != displayed_inputs.end()) {
++                    continue;
++                }
++#endif
+                 bound_inputs.push_back(binding);
+             }
+         }
+@@ -292,6 +303,10 @@ void Modal::render_menu_actions() {
+             continue;
+         }
+ 
++#if defined(__SWITCH__)
++        displayed_inputs.insert(displayed_inputs.end(), bound_inputs.begin(), bound_inputs.end());
++#endif
++
+         auto action_wrapper = context.create_element<Element>(menu_actions_wrapper, 0, "span", false);
+         action_wrapper->set_display(Display::Flex);
+         action_wrapper->set_flex_direction(FlexDirection::Row);
+diff --git a/recompui/src/renderer/rt64_render_context.cpp b/recompui/src/renderer/rt64_render_context.cpp
+index a7954c7..3318ea7 100644
+--- a/recompui/src/renderer/rt64_render_context.cpp
++++ b/recompui/src/renderer/rt64_render_context.cpp
+@@ -177,6 +177,10 @@ void set_application_user_config(RT64::Application* application, const ultramode
+     application->userConfig.refreshRateTarget = config.rr_manual_value;
+     application->userConfig.internalColorFormat = to_rt64(config.hpfb_option);
+     application->userConfig.displayBuffering = RT64::UserConfiguration::DisplayBuffering::Triple;
++#if defined(__SWITCH__)
++    application->userConfig.internalColorFormat = RT64::UserConfiguration::InternalColorFormat::Standard;
++    application->userConfig.displayBuffering = RT64::UserConfiguration::DisplayBuffering::Double;
++#endif
+ }
+ 
+ ultramodern::renderer::SetupResult map_setup_result(RT64::Application::SetupResult rt64_result) {
+@@ -227,6 +231,8 @@ renderer::RT64Context::RT64Context(uint8_t* rdram, ultramodern::renderer::Window
+     appCore.window = window_handle.window;
+ #elif defined(__linux__) || defined(__ANDROID__)
+     appCore.window = window_handle;
++#elif defined(__SWITCH__)
++    appCore.window = reinterpret_cast<plume::RenderWindow>(window_handle);
+ #elif defined(__APPLE__)
+     appCore.window.window = window_handle.window;
+     appCore.window.view = window_handle.view;
+@@ -382,11 +388,22 @@ bool renderer::RT64Context::update_config(const ultramodern::renderer::GraphicsC
+     bool aspect_ratio_changed = new_config.ar_option != old_config.ar_option;
+     bool downsampling_changed = new_config.ds_option != old_config.ds_option;
+     bool msaa_changed = new_config.msaa_option != old_config.msaa_option;
++#if defined(__SWITCH__)
++    if (msaa_changed) {
++        // Publish userConfig from inside updateMultisampling's idle-queue transaction
++        // after sample-count-dependent shaders and targets are rebuilt.
++        app->updateMultisampling();
++    }
++    else {
++        app->updateUserConfig(resolution_changed || aspect_ratio_changed || downsampling_changed);
++    }
++#else
+     app->updateUserConfig(resolution_changed || aspect_ratio_changed || downsampling_changed || msaa_changed);
+ 
+     if (msaa_changed) {
+         app->updateMultisampling();
+     }
++#endif
+     return true;
+ }
+ 
+diff --git a/recompui/src/renderer/ui_renderer.cpp b/recompui/src/renderer/ui_renderer.cpp
+index 5ca5349..4835dcf 100644
+--- a/recompui/src/renderer/ui_renderer.cpp
++++ b/recompui/src/renderer/ui_renderer.cpp
+@@ -161,11 +161,13 @@ public:
+         interface_ = interface;
+         device_ = device;
+ 
+-        // Enable 4X MSAA if supported by the device.
++#if !defined(__SWITCH__)
++        // Enable 8X MSAA if supported by the device.
+         const plume::RenderSampleCounts desired_sample_count = plume::RenderSampleCount::COUNT_8;
+         if (device_->getSampleCountsSupported(SwapChainFormat) & desired_sample_count) {
+             multisampling_.sampleCount = desired_sample_count;
+         }
++#endif
+ 
+         vertex_buffer_.flags_ = plume::RenderBufferFlag::VERTEX;
+         index_buffer_.flags_ = plume::RenderBufferFlag::INDEX;
+@@ -547,6 +549,8 @@ public:
+             copy_command_list_->copyTextureRegion(
+                 plume::RenderTextureCopyLocation::Subresource(texture.get()),
+                 plume::RenderTextureCopyLocation::PlacedFootprint(copy_buffer_.get(), RmlTextureFormat, source_dimensions.x, source_dimensions.y, 1, row_width));
++            copy_command_list_->barriers(plume::RenderBarrierStage::GRAPHICS,
++                plume::RenderTextureBarrier(texture.get(), plume::RenderTextureLayout::SHADER_READ));
+             
+             // End the command list, execute it and wait.
+             copy_command_list_->end();
+diff --git a/recompui/src/util/file.cpp b/recompui/src/util/file.cpp
+index 7ee84ed..ed529ae 100644
+--- a/recompui/src/util/file.cpp
++++ b/recompui/src/util/file.cpp
+@@ -1,7 +1,9 @@
+ #include "file.h"
+ 
+ #include <SDL.h>
++#if !defined(__SWITCH__)
+ #include "nfd.h"
++#endif
+ #include "RmlUi/Core.h"
+ 
+ #include "recompui/program_config.h"
+@@ -20,6 +22,7 @@
+ #endif
+ 
+ namespace recompui {
++#if !defined(__SWITCH__)
+     static void perform_file_dialog_operation(const std::function<void(bool, const std::filesystem::path&)>& callback) {
+         nfdnchar_t* native_path = nullptr;
+         nfdresult_t result = NFD_OpenDialogN(&native_path, nullptr, 0, nullptr);
+@@ -57,8 +60,15 @@ namespace recompui {
+ 
+         callback(success, paths);
+     }
++#endif
+ 
+     std::filesystem::path file::get_app_folder_path() {
++#if defined(__SWITCH__)
++#ifndef RECOMP_SWITCH_APP_FOLDER
++#define RECOMP_SWITCH_APP_FOLDER "sdmc:/switch/snowboardkids2-recompiled"
++#endif
++        return RECOMP_SWITCH_APP_FOLDER;
++#else
+         // directly check for portable.txt (windows and native linux binary)
+         if (std::filesystem::exists("portable.txt")) {
+             return std::filesystem::current_path();
+@@ -112,10 +122,13 @@ namespace recompui {
+ #endif
+ 
+         return recomp_dir;
++#endif
+     }
+ 
+     std::filesystem::path file::get_program_path() {
+-#if defined(__APPLE__)
++#if defined(__SWITCH__)
++        return file::get_app_folder_path();
++#elif defined(__APPLE__)
+         return file::apple::get_bundle_resource_directory();
+ #elif defined(__linux__) && defined(RECOMP_FLATPAK)
+         return "/app/bin";
+@@ -129,7 +142,10 @@ namespace recompui {
+     }
+ 
+     void file::open_file_dialog(std::function<void(bool success, const std::filesystem::path& path)> callback) {
+-#ifdef __APPLE__
++#if defined(__SWITCH__)
++        const std::filesystem::path rom_path = file::get_app_folder_path() / "snowboardkids2.z64";
++        callback(std::filesystem::is_regular_file(rom_path), rom_path);
++#elif defined(__APPLE__)
+         file::apple::dispatch_on_ui_thread([callback]() {
+             perform_file_dialog_operation(callback);
+         });
+@@ -139,7 +155,9 @@ namespace recompui {
+     }
+ 
+     void file::open_file_dialog_multiple(std::function<void(bool success, const std::list<std::filesystem::path>& paths)> callback) {
+-#ifdef __APPLE__
++#if defined(__SWITCH__)
++        callback(false, {});
++#elif defined(__APPLE__)
+         file::apple::dispatch_on_ui_thread([callback]() {
+             perform_file_dialog_operation_multiple(callback);
+         });
