@@ -41,7 +41,7 @@ jobs:
 
       - name: Restore cached Switch NVK package
         id: cache-nvk
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: build/switch/nvk/source/nvk-switch
           key: switch-nvk-v1-${{ hashFiles('scripts/build-switch-nvk.sh', 'switch/nvk/switch-nvk-build.patch') }}
@@ -50,10 +50,17 @@ jobs:
         if: steps.cache-nvk.outputs.cache-hit != 'true'
         run: ./scripts/build-switch-nvk.sh
 
+      - name: Save Switch NVK package to cache
+        if: steps.cache-nvk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/switch/nvk/source/nvk-switch
+          key: switch-nvk-v1-${{ hashFiles('scripts/build-switch-nvk.sh', 'switch/nvk/switch-nvk-build.patch') }}
+
       - name: Prepare disposable Switch dependencies and verify patches
         run: |
-          ./scripts/prepare-switch-dependencies.sh build/switch/deps
-          ./scripts/apply-switch-patches.sh build/switch/deps --check
+          ./scripts/prepare-switch-dependencies.sh
+          ./scripts/apply-switch-patches.sh "${GITHUB_WORKSPACE}/build/switch/deps" --check
 
       - name: Obtain build-time ROM for static recompilation (if configured)
         id: rom
