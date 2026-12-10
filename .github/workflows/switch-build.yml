@@ -4,16 +4,21 @@ on:
   push:
     branches:
       - 'switch-port*'
+    tags:
+      - 'v*-switch.*'
   pull_request:
     branches:
       - 'switch-port*'
   workflow_dispatch:
     inputs:
       game_version:
-        description: 'Optional GAME_VERSION override (e.g. 2.0.2+switch)'
+        description: 'Optional GAME_VERSION override (e.g. 1.3.0-switch.1)'
         required: false
         default: ''
         type: string
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -129,6 +134,9 @@ jobs:
         if: steps.rom.outputs.available == 'true'
         run: |
           VERSION="${GAME_VERSION}"
+          if [ -z "${VERSION}" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
           if [ -z "${VERSION}" ] && ! git tag --merged HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
             VERSION="2.0.2+$(git rev-parse HEAD | tail -c 5)"
           fi
@@ -158,13 +166,27 @@ jobs:
           fi
           ls -lh build/switch/full/snowboardkids2-recompiled.nro build/switch/full/snowboardkids2-switch.zip
 
-      - name: Upload bring-your-own-ROM Switch ZIP artifact
+      - name: Upload bring-your-own-ROM Switch ZIP and NRO artifacts
         if: steps.rom.outputs.available == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: snowboardkids2-switch
-          path: build/switch/full/snowboardkids2-switch.zip
+          path: |
+            build/switch/full/snowboardkids2-switch.zip
+            build/switch/full/snowboardkids2-recompiled.nro
           if-no-files-found: error
+
+      - name: Attach ZIP and NRO to GitHub Release (on tag push)
+        if: steps.rom.outputs.available == 'true' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              build/switch/full/snowboardkids2-switch.zip \
+              build/switch/full/snowboardkids2-recompiled.nro \
+              --clobber
+          fi
 
       - name: Write job summary when ROM secret is not configured
         if: steps.rom.outputs.available != 'true'
