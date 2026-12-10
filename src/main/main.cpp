@@ -827,6 +827,18 @@ int main(int argc, char** argv) {
 
 #if defined(__SWITCH__)
     std::set_terminate([]() {
+        if (auto ex = std::current_exception()) {
+            try {
+                std::rethrow_exception(ex);
+            } catch (const std::exception& e) {
+                fprintf(stderr, "Uncaught exception: %s\n", e.what());
+            } catch (...) {
+                fprintf(stderr, "Uncaught unknown exception\n");
+            }
+        } else {
+            fprintf(stderr, "std::terminate called without active exception\n");
+        }
+        fflush(stderr);
         std::_Exit(EXIT_FAILURE);
     });
     setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);

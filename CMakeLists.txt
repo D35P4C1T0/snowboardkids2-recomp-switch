@@ -561,6 +561,7 @@ if (SK2_IS_SWITCH)
         ${SWITCH_FREETYPE_INCLUDE_DIRS}
     )
     target_link_options(SnowboardKids2Recompiled PRIVATE
+        -Wl,--allow-multiple-definition
         -Wl,--wrap=open
         -Wl,--wrap=close
         -Wl,--wrap=stat
@@ -574,10 +575,11 @@ if (SK2_IS_SWITCH)
         pthread
     )
     target_link_libraries(plume PUBLIC
-        -Wl,--start-group
+        -Wl,--whole-archive
         SwitchNVK
+        -Wl,--no-whole-archive
         SwitchExpat
-        -Wl,--end-group
+        libzstd_static
     )
     target_link_libraries(SnowboardKids2Recompiled PRIVATE
         PkgConfig::SWITCH_FREETYPE

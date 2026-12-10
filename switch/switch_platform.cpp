@@ -1,9 +1,30 @@
+#include <cstdio>
+#include <netinet/in.h>
 #include <switch.h>
 
 extern "C" {
 // Full title-takeover homebrew runs with the Application applet profile and full RAM.
 u32 __nx_applet_type = AppletType_Application;
 size_t __nx_heap_size = 0;
+
+static bool g_nxlink_socket_initialized = false;
+
+void userAppInit(void) {
+    // Only connect nxlink stdio when launched via nxlink; normal SD launches skip socket init.
+    if (__nxlink_host.s_addr != 0 && R_SUCCEEDED(socketInitializeDefault())) {
+        g_nxlink_socket_initialized = true;
+        nxlinkStdio();
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+}
+
+void userAppExit(void) {
+    if (g_nxlink_socket_initialized) {
+        socketExit();
+        g_nxlink_socket_initialized = false;
+    }
+}
 
 // devkitPro's static libSDL2.a pulls in SDL_egl.o through SWITCH_bootstrap even
 // though the Switch port renders exclusively through NVK Vulkan and never creates
