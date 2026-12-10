@@ -1,6 +1,6 @@
 # Nintendo Switch Port Architecture
 
-This branch (`switch-port-rewrite`) is a clean, lean reimplementation of the Nintendo Switch homebrew port built on `upstream/main` (`v2.0.2`).
+This branch (`switch-port`) is a clean, lean Nintendo Switch homebrew port built on `upstream/main` (`v2.0.2`).
 
 ## Design Overview
 
